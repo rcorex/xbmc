@@ -583,6 +583,7 @@ private:
   std::unique_ptr<ActiveAE::CActiveAEBufferPoolResample> m_audioResample{nullptr};
   std::unique_ptr<CAEEncoderFFmpeg> m_audioEncoder{nullptr};
   CAELimiter m_audioLimiter;
+  std::atomic<float> m_volumeAmplificationBoost{0.0f};
   std::atomic<unsigned long> m_droppedFrames{0};
 
   CWorkerGate m_videoGate;
@@ -604,6 +605,8 @@ private:
   std::atomic<bool> m_videoClosed{true};
   std::atomic<bool> m_audioClosed{true};
   std::atomic<bool> m_allowPassthrough{false};
+  std::atomic<bool> m_downmixStereo{false};
+  std::atomic<bool> m_downmixStereoOnly71{false};
 
   mutable std::mutex m_timingMutex;
   Timing m_timing{}; // Protected by m_timingMutex.
