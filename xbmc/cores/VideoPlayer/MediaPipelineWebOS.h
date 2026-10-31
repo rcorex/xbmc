@@ -604,6 +604,7 @@ private:
 
   std::atomic<bool> m_videoClosed{true};
   std::atomic<bool> m_audioClosed{true};
+  std::atomic<bool> m_allowPassthrough{false};
 
   mutable std::mutex m_timingMutex;
   Timing m_timing{}; // Protected by m_timingMutex.
