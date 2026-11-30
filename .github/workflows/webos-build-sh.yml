@@ -132,7 +132,11 @@ jobs:
       - name: Package Kodi app
         working-directory: build
         run: |
-          make strip
+          make verify-libs
+          STRIP="$HOME/kodi-dev/arm-webos-linux-gnueabi_sdk-buildroot/bin/arm-webos-linux-gnueabi-strip"
+          APP_BIN=$(sed -n 's/.*"main": "\([^"]*\)".*/\1/p' tools/webOS/packaging/appinfo.json)
+          "$STRIP" "tools/webOS/packaging/$APP_BIN"
+          find tools/webOS/packaging -iname '*.so*' -type f -exec "$STRIP" {} +
           ares-package --no-minify tools/webOS/packaging
 
       - name: Upload IPK Artifact
