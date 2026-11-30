@@ -723,7 +723,8 @@ public:
   /*! \brief Get many items' stream details as GetStreamDetails() does; keeps m_parsedDetails. */
   void GetStreamDetailsForList(const std::vector<CVideoInfoTag*>& tags);
   /*!
-   * \brief Add many items' stream details without picking best streams, which copying them does.
+   * \brief Add many items' stream details and stored content geometry without picking best
+   * streams, which copying them does.
    * \return false if the database isn't open or the query failed, leaving the details incomplete.
    */
   bool AddStreamDetailsForList(const std::vector<CVideoInfoTag*>& tags);
@@ -1610,13 +1611,13 @@ protected:
   CVideoInfoTag GetDetailsForMusicVideo(const dbiplus::sql_record* const record, int getDetails = VideoDbDetailsNone);
   bool GetPeopleNav(const std::string& strBaseDir,
                     CFileItemList& items,
-                    const char* type,
+                    KODI::MEDIA::TYPE kind,
                     VideoDbContentType idContent = VideoDbContentType::UNKNOWN,
                     const Filter& filter = Filter(),
                     bool countOnly = false);
   bool GetNavCommon(const std::string& strBaseDir,
                     CFileItemList& items,
-                    const char* type,
+                    KODI::MEDIA::TYPE kind,
                     VideoDbContentType idContent = VideoDbContentType::UNKNOWN,
                     const Filter& filter = Filter(),
                     bool countOnly = false);
@@ -1657,6 +1658,10 @@ private:
   //! \brief Announce an update for an item named by its stored media type, which an actor has
   //! but no KODI::MEDIA::TYPE names.
   static void AnnounceUpdate(const std::string& mediaType, int id);
+
+  //! \brief Set the stored content geometry of the files in \p fileIds on their tags in \p byFile.
+  void AddStoredContentGeometryForList(const std::map<int, std::vector<CVideoInfoTag*>>& byFile,
+                                       const std::string& fileIds);
 
   void CreateTables() override;
   void CreateAnalytics() override;
