@@ -1,5 +1,5 @@
 include ../../Makefile.include GNUTLS-VERSION ../../download-files.include
-DEPS = ../../Makefile.include Makefile ../../download-files.include \
+DEPS = ../../Makefile.include Makefile GNUTLS-VERSION ../../download-files.include \
                               0002-makefile-am-wasm-fix.patch \
                               0003-counted-by-clang-19.patch
 
@@ -30,10 +30,8 @@ CONFIGURE=./configure --prefix=$(PREFIX) \
                       --without-p11-kit \
                       --disable-nls \
                       --with-included-unistring \
-                      --enable-local-libopts \
                       --disable-doc \
                       --disable-tests \
-                      --disable-guile \
                       --disable-tools \
                       --without-idn \
                       --without-brotli \
