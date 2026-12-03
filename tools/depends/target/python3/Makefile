@@ -8,8 +8,7 @@ DEPS = ../../Makefile.include Makefile PYTHON3-VERSION ../../download-files.incl
                                  14-wasm-build-wasm-default.patch \
                                  15-wasm-static-hacl.patch \
                                  16-ios-static-nonframework.patch \
-                                 19-tvos-disable-fork-exec.patch \
-                                 20-tvos-no-scproxy.patch \
+                                 19-tvos-host.patch \
                                  21-wasm-em-js-deps.patch \
                                  22-wasm-trampoline-static.patch \
                                  23-wasm-static-linking.patch \
@@ -81,13 +80,10 @@ PY_MODULES = py_cv_module_grp=n/a \
              py_cv_module_readline=n/a \
              py_cv_module__curses=n/a \
              py_cv_module__curses_panel=n/a \
-             py_cv_module_xx=n/a \
              py_cv_module_xxlimited=n/a \
              py_cv_module_xxlimited_35=n/a \
              py_cv_module_xxsubtype=n/a \
-             py_cv_module__xxsubinterpreters=n/a \
              py_cv_module__tkinter=n/a \
-             py_cv_module__curses=n/a \
              py_cv_module__codecs_jp=n/a \
              py_cv_module__codecs_kr=n/a \
              py_cv_module__codecs_tw=n/a
@@ -104,15 +100,17 @@ ifeq ($(OS), darwin_embedded)
   PY_MODULES+= py_cv_module__posixsubprocess=n/a \
                py_cv_module__scproxy=n/a
 
-  # A real iOS triplet, not the tree's darwin one: CPython derives ac_sys_system,
-  # the deployment target and the simulator split from it.
+  # A real iOS/tvOS triplet, not the tree's darwin one: CPython derives
+  # ac_sys_system, the deployment target and the simulator split from it.
   ifeq ($(findstring iphone,$(TARGET_PLATFORM)),iphone)
     PYTHON_HOST=$(subst -darwin,-ios$(APPLE_DEPLOYMENT_TARGET),$(HOST))
-    ifeq ($(TARGET_PLATFORM),iphonesimulator)
-      PYTHON_HOST:=$(PYTHON_HOST)-simulator
-    endif
-    EXTRA_CONFIGURE+= --host=$(PYTHON_HOST)
+  else
+    PYTHON_HOST=$(subst -darwin,-tvos$(APPLE_DEPLOYMENT_TARGET),$(HOST))
   endif
+  ifeq ($(findstring simulator,$(TARGET_PLATFORM)),simulator)
+    PYTHON_HOST:=$(PYTHON_HOST)-simulator
+  endif
+  EXTRA_CONFIGURE+= --host=$(PYTHON_HOST)
 endif
 
 # configuration settings
@@ -162,9 +160,8 @@ ifeq ($(findstring iphone,$(TARGET_PLATFORM)),iphone)
 	cd $(PLATFORM); patch -p1 -i ../16-ios-static-nonframework.patch
 endif
 ifeq ($(findstring appletv,$(TARGET_PLATFORM)),appletv)
-	# TODO: drop once tvOS is built as a real Python platform
-	cd $(PLATFORM); patch -p1 -i ../19-tvos-disable-fork-exec.patch
-	cd $(PLATFORM); patch -p1 -i ../20-tvos-no-scproxy.patch
+# Subset of python/cpython#159944 (3.16); drop it when we bump python past 3.16.
+	cd $(PLATFORM); patch -p1 -i ../19-tvos-host.patch
 endif
 	cd $(PLATFORM); $(AUTORECONF)
 	cd $(PLATFORM); $(CONFIGURE)
@@ -176,7 +173,7 @@ $(LIBDYLIB): .configured-$(PLATFORM)
 
 .installed-$(PLATFORM): $(LIBDYLIB)
 # We specifically use -j1 as some threading issues can occur with install directory creation
-	$(MAKE) -C $(PLATFORM) $(HOSTPLATFORM) install -j1
+	$(MAKE) -C $(PLATFORM) install -j1
 	find $(PREFIX)/lib/python$(PYTHON_VERSION) -type f -name "*.pyc" -delete
 	find $(PREFIX)/lib/python$(PYTHON_VERSION) -type d -name "config-$(PYTHON_VERSION)-*" -exec rm -r {} +
 # pip's installer, venv and the Tk tools cannot be used with the embedded interpreter

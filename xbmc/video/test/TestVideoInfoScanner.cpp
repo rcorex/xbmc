@@ -35,6 +35,7 @@
 #include "settings/MediaSourceSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "test/TestAnnouncements.h"
 #include "test/TestUtils.h"
 #include "utils/Artwork.h"
 #include "utils/JSONVariantParser.h"
@@ -682,6 +683,13 @@ protected:
 
   int CountMovies() { return m_db.GetSingleValueInt("SELECT COUNT(*) FROM movie"); }
 
+  //! The edition of the library's only video, found without its path, as a stack's is long
+  std::string OnlyEdition()
+  {
+    return m_db.GetSingleValue("SELECT videoversiontype.name FROM videoversion JOIN "
+                               "videoversiontype ON videoversiontype.id = videoversion.idType");
+  }
+
   //! Searching for Film finds it, with its tmdb id, which a refresh looks it up by
   static void FilmFound()
   {
@@ -909,6 +917,18 @@ TEST_F(TestVideoInfoScanner, AMovieIsAddedFromItsNfo)
 
   EXPECT_GT(m_db.GetMovieId(movie), 0);
   EXPECT_EQ("Film (2010)", m_db.GetSingleValue("SELECT c00 FROM movie"));
+}
+
+// UPnP refreshes its containers from an update's type and id, not from its item
+TEST_F(TestVideoInfoScanner, AnAddedMovieIsAnnouncedByTypeAndId)
+{
+  const std::string movie{FolderMovie(Folder(m_root, "Film (2010)"), "Film (2010).mkv")};
+  const auto announcements{std::make_shared<CQueuedAnnouncements>()};
+  const CScopedAnnouncementManager registered{announcements};
+
+  Scan();
+
+  EXPECT_EQ(1, announcements->CountUpdated(KODI::MEDIA::TYPE::MOVIE, m_db.GetMovieId(movie)));
 }
 
 TEST_F(TestVideoInfoScanner, AMovieAddedToAScannedFolderIsFound)
@@ -1374,6 +1394,107 @@ TEST_F(TestVideoInfoScanner, AnEditionInTheFileNameNamesTheMoviesVersion)
   Scan();
 
   EXPECT_EQ("Director's Cut", m_db.GetVideoVersionInfo(movie).m_assetTypeName);
+}
+
+TEST_F(TestVideoInfoScanner, AnEditionInTheFolderNameNamesTheMoviesVersion)
+{
+  const std::string folder{Folder(m_root, "Film (2010) {edition=Director's Cut}")};
+  const std::string movie{FolderMovie(folder, "movie.mkv")};
+
+  Scan();
+
+  EXPECT_EQ("Director's Cut", m_db.GetVideoVersionInfo(movie).m_assetTypeName);
+}
+
+TEST_F(TestVideoInfoScanner, AnEditionInTheFileNameWinsOverOneInTheFolderName)
+{
+  const std::string folder{Folder(m_root, "Film (2010) {edition=Director's Cut}")};
+  const std::string movie{FolderMovie(folder, "Film (2010) {edition=Extended Edition}.mkv")};
+
+  Scan();
+
+  EXPECT_EQ("Extended Edition", m_db.GetVideoVersionInfo(movie).m_assetTypeName);
+}
+
+// A '+' in a local folder's name is a '+', not a space as in a URL
+TEST_F(TestVideoInfoScanner, AnEditionInTheFolderNameKeepsItsPlus)
+{
+  const std::string folder{Folder(m_root, "Film (2010) {edition=IMAX+}")};
+  const std::string movie{FolderMovie(folder, "movie.mkv")};
+
+  Scan();
+
+  EXPECT_EQ("IMAX+", m_db.GetVideoVersionInfo(movie).m_assetTypeName);
+}
+
+TEST_F(TestVideoInfoScanner, AnEditionInAStacksFolderNameKeepsItsPlus)
+{
+  const std::string folder{Folder(m_root, "Film (2010) {edition=IMAX+}")};
+  FolderMovie(folder, "Film (2010) cd1.mkv");
+  File(folder, "Film (2010) cd2.mkv");
+
+  Scan();
+
+  ASSERT_EQ(1, CountMovies());
+  EXPECT_EQ("IMAX+", OnlyEdition());
+}
+
+// A folder stack is named by the name its part folders share, as its title is
+TEST_F(TestVideoInfoScanner, AnEditionInAFolderStacksPartNamesKeepsItsPlus)
+{
+  const std::string folder{Folder(m_root, "Film (2010)")};
+  Nfo(folder, "movie.nfo", "Film");
+  File(Folder(folder, "Film {edition=IMAX+} CD1"), "Film.mkv");
+  File(Folder(folder, "Film {edition=IMAX+} CD2"), "Film.mkv");
+
+  Scan();
+
+  ASSERT_EQ(1, CountMovies());
+  EXPECT_EQ("IMAX+", OnlyEdition());
+}
+
+TEST_F(TestVideoInfoScanner, AnEditionInTheFolderNameIsNotUsedWithoutFolderNames)
+{
+  ASSERT_TRUE(m_db.ExecuteQuery(
+      m_db.PrepareSQL("UPDATE path SET useFolderNames=0 WHERE idPath=%i", m_db.GetPathId(m_root))));
+  const std::string folder{Folder(m_root, "Film (2010) {edition=Director's Cut}")};
+  const std::string movie{FolderMovie(folder, "movie.mkv")};
+
+  Scan();
+
+  ASSERT_GT(m_db.GetMovieId(movie), 0);
+  EXPECT_NE("Director's Cut", m_db.GetVideoVersionInfo(movie).m_assetTypeName);
+}
+
+// A disc's file names can't give its edition, so an edition name spelt out in its folder's name
+// does. A movie file's folder name only gives one as an attribute. Only editions the library
+// knows are looked for, and the built-in ones have no names without the language strings.
+TEST_F(TestVideoInfoScanner, AnEditionNameInTheFolderNameNamesADiscsVersion)
+{
+  ASSERT_GT(m_db.AddVideoVersionType("Director's Cut", VideoAssetTypeOwner::USER,
+                                     VideoAssetType::VERSION),
+            0);
+  const std::string folder{Folder(m_root, "Film (2010) Director's Cut")};
+  Nfo(folder, "movie.nfo", "Film");
+  const std::string disc{DvdRip(folder)};
+
+  Scan();
+
+  EXPECT_EQ("Director's Cut", m_db.GetVideoVersionInfo(disc).m_assetTypeName);
+}
+
+TEST_F(TestVideoInfoScanner, AnEditionNameInTheFolderNameDoesNotNameAFilesVersion)
+{
+  ASSERT_GT(m_db.AddVideoVersionType("Director's Cut", VideoAssetTypeOwner::USER,
+                                     VideoAssetType::VERSION),
+            0);
+  const std::string folder{Folder(m_root, "Film (2010) Director's Cut")};
+  const std::string movie{FolderMovie(folder, "movie.mkv")};
+
+  Scan();
+
+  ASSERT_GT(m_db.GetMovieId(movie), 0);
+  EXPECT_NE("Director's Cut", m_db.GetVideoVersionInfo(movie).m_assetTypeName);
 }
 
 // The identifier a movie is looked up by. Only a python scraper is given one, which the test

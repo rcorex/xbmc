@@ -659,18 +659,11 @@ public:
                          bool countOnly = false);
   int GetDiscsCount(const std::string& baseDir, const Filter& filter = Filter());
   int GetSongsCount(const Filter& filter = Filter());
+
+  //! \brief The number of different album names the songs carry
+  int GetAlbumNamesCount() const;
   bool GetFilter(CDbUrl& musicUrl, Filter& filter, SortDescription& sorting) override;
   int GetOrderFilter(KODI::MEDIA::TYPE type, const SortDescription& sorting, Filter& filter) const;
-
-  /////////////////////////////////////////////////
-  // Party Mode
-  /////////////////////////////////////////////////
-  /*! \brief Gets song IDs in random order that match the filter criteria
-  \param filter the criteria to apply in the query
-  \param songIDs a vector of <1, id> pairs suited to party mode use
-  \return count of song ids found.
-  */
-  unsigned int GetRandomSongIDs(const Filter& filter, std::vector<std::pair<int, int>>& songIDs);
 
   /////////////////////////////////////////////////
   // JSON-RPC

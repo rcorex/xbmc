@@ -22,7 +22,6 @@ else
     PLATFORM = native
     TARBALLS_LOCATION = $(ROOT_DIR)
     HASH_TOOL = sha512sum
-    HASH_TOOL_FLAGS = -c --status
     DAV1D_INSTALL_PREFIX = --prefix $(PREFIX) --libdir $(PREFIX)/lib
     MESON = meson
     NINJA = ninja
@@ -77,7 +76,7 @@ $(LIBDYLIB): .configured-$(PLATFORM)
 	touch $@
 
 clean:
-	$(MAKE) -C $(PLATFORM) clean
+	$(NINJA) -C $(PLATFORM)/build clean
 	rm -f .installed-$(PLATFORM) .configured-$(PLATFORM)
 
 distclean:
