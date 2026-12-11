@@ -365,8 +365,9 @@ void CFileCache::Process()
     // variable read factor based on cache level
     if (useAdaptativeReadFactor)
     {
-      // cache level [0.0 - 1.0]
-      const double level = static_cast<double>(m_writePos - m_readPos) / m_maxForward;
+      // cache level [0.0 - 1.0]; unknown forward capacity reads as an empty cache
+      const double level =
+          m_maxForward > 0 ? static_cast<double>(m_writePos - m_readPos) / m_maxForward : 0.0;
       readFactor = static_cast<float>(level * -2.5 + 4.0); // read factor [4.0x - 1.5x]
     }
 
@@ -381,7 +382,7 @@ void CFileCache::Process()
       if (limiter.Rate(m_writePos) < m_writeRate * readFactor)
         break;
 
-      if (m_seekEvent.Wait(m_processWait))
+      if (m_seekEvent.Wait(m_processWait.load()))
       {
         if (!m_bStop)
           m_seekEvent.Set();
@@ -503,7 +504,7 @@ void CFileCache::Process()
       if (forward + m_chunkSize >= m_forwardCacheSize)
       {
         if (m_writeRateActual < m_writeRate)
-          m_writeRateLowSpeed = m_writeRateActual;
+          m_writeRateLowSpeed = m_writeRateActual.load();
 
         m_bFilling = false;
       }
@@ -592,6 +593,14 @@ retry:
     return 0;
   }
 
+  if (iRc == CACHE_RC_ERROR)
+  {
+    CLog::Log(LOGERROR, "CFileCache::{} - <{}> cache strategy returned error", __FUNCTION__,
+              m_sourcePath);
+    SetLastError(EIO);
+    return -1;
+  }
+
   // unknown error code
   CLog::Log(LOGERROR, "CFileCache::{} - <{}> cache strategy returned unknown error code {}",
             __FUNCTION__, m_sourcePath, (int)iRc);
@@ -618,7 +627,7 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
   else if (iWhence != SEEK_SET)
     return -1;
 
-  if (iTarget == m_readPos && m_sourcePositionValid)
+  if (iTarget == m_readPos && m_sourcePositionValid && m_pCache->IsReadPositionValid())
     return m_readPos;
 
   const bool sourcePositionInvalid = !m_sourcePositionValid;
@@ -724,8 +733,7 @@ int CFileCache::IoControl(IOControl request, void* param)
     status->forward = m_pCache->WaitForData(0, 0ms);
     status->maxrate = m_writeRate;
     status->currate = m_writeRateActual;
-    status->lowrate = m_writeRateLowSpeed;
-    m_writeRateLowSpeed = 0; // Reset low speed condition
+    status->lowrate = m_writeRateLowSpeed.exchange(0); // Reset low speed condition
     return 0;
   }
 

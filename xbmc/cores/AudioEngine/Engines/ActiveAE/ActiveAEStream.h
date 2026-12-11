@@ -119,7 +119,7 @@ public:
   void Flush();
   void SetDrain(bool drain);
   bool IsDrained();
-  void SetRR(double rr, double atempoThreshold);
+  void SetRR(double rr, double atempoThreshold, bool keepTempo = false);
   double GetRR();
   void FillBuffer();
   bool DoesNormalize();
@@ -278,6 +278,7 @@ protected:
   //! Set by CActiveAE when it reinitialises the sink under this stream.
   std::atomic<bool> m_sinkFormatChanged{false};
   bool m_forceResampler;
+  bool m_realtime{false};
   IAEClockCallback *m_pClock;
   CSyncError m_syncError;
   double m_lastSyncError;

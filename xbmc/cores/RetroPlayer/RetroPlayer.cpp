@@ -50,6 +50,7 @@
 #include "resources/ResourcesComponent.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
+#include "utils/MemUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 #include "windowing/WinSystem.h"
@@ -140,6 +141,9 @@ bool CRetroPlayer::Open(const CFileItem& file, const CPlayerOptions& options)
   m_guiMessenger = std::make_unique<CGUIGameMessenger>(*m_processInfo);
   m_renderManager = std::make_unique<CRPRenderManager>(*m_processInfo);
 
+  if (!bStandalone)
+    m_renderManager->SetBezel(GAME::CGameUtils::GetBezel(fileCopy));
+
   std::unique_lock lock(m_mutex);
 
   if (IsPlaying())
@@ -218,7 +222,8 @@ bool CRetroPlayer::Open(const CFileItem& file, const CPlayerOptions& options)
       m_gameClient->Unload();
     m_gameClient.reset();
     m_streamManager.reset();
-    m_processInfo->GetDisplayPacing().SetRefreshRateSource({});
+    if (m_processInfo)
+      m_processInfo->GetDisplayPacing().SetRefreshRateSource({});
     m_displayClock.reset();
   }
 
@@ -240,6 +245,8 @@ bool CRetroPlayer::CloseFile(bool reopen /* = false */)
   m_playbackControl.reset();
 
   std::unique_lock lock(m_mutex);
+
+  const bool unloadingClient = static_cast<bool>(m_gameClient);
 
   if (m_playback)
     m_playback->Quiesce();
@@ -287,8 +294,14 @@ bool CRetroPlayer::CloseFile(bool reopen /* = false */)
   }
   m_processInfo.reset();
   m_displayClock.reset();
+
   CLog::Log(LOGDEBUG, "RetroPlayer[PLAYER]: Playback stopped");
   m_callback.OnPlayBackStopped();
+
+  // The game client freed most of its memory as it unloaded, and the allocator
+  // can keep freed memory instead of returning it to the system
+  if (unloadingClient)
+    KODI::MEMORY::TrimHeap();
 
   return true;
 }
@@ -524,6 +537,11 @@ bool CRetroPlayer::SupportsDiscControl() const
     return m_gameClient->Discs().SupportsDiscControl();
 
   return false;
+}
+
+bool CRetroPlayer::HasBezel() const
+{
+  return m_renderManager && m_renderManager->HasBezel();
 }
 
 bool CRetroPlayer::IsDiscEjected() const

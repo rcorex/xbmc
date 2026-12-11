@@ -9,6 +9,7 @@
 #include "NetworkWin10.h"
 
 #include "filesystem/SpecialProtocol.h"
+#include "network/NetworkUtils.h"
 #include "settings/Settings.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
@@ -64,6 +65,7 @@ constexpr int MAC_LENGTH = 6; // fixed MAC length used in CNetworkInterface
 }
 
 using namespace winrt::Windows::Networking::Connectivity;
+using namespace KODI;
 
 CNetworkInterfaceWin10::CNetworkInterfaceWin10(const PIP_ADAPTER_ADDRESSES address)
   : m_adapterAddr(address)
@@ -116,7 +118,7 @@ std::string CNetworkInterfaceWin10::GetCurrentIPAddress(void) const
   {
     if (address->Address.lpSockaddr->sa_family == AF_INET)
     {
-      result = CNetworkBase::GetIpStr(address->Address.lpSockaddr);
+      result = NETWORK::GetIpStr(address->Address.lpSockaddr);
       break;
     }
     address = address->Next;
@@ -134,7 +136,7 @@ std::string CNetworkInterfaceWin10::GetCurrentNetmask(void) const
   {
     if (address->Address.lpSockaddr->sa_family == AF_INET)
     {
-      result = CNetworkBase::GetMaskByPrefixLength(address->OnLinkPrefixLength);
+      result = NETWORK::GetMaskByPrefixLength(address->OnLinkPrefixLength);
       break;
     }
     address = address->Next;
@@ -152,7 +154,7 @@ std::string CNetworkInterfaceWin10::GetCurrentDefaultGateway(void) const
   {
     if (address->Address.lpSockaddr->sa_family == AF_INET)
     {
-      result = CNetworkBase::GetIpStr(address->Address.lpSockaddr);
+      result = NETWORK::GetIpStr(address->Address.lpSockaddr);
       break;
     }
     address = address->Next;
@@ -298,7 +300,7 @@ std::vector<std::string> CNetworkWin10::GetNameServers(void)
   return result;
 }
 
-bool CNetworkWin10::PingHost(unsigned long host, unsigned int timeout_ms /* = 2000 */)
+bool CNetworkWin10::IcmpPing(unsigned long host, const std::chrono::milliseconds timeout)
 {
   char SendData[] = "poke";
   HANDLE hIcmpFile = IcmpCreateFile();
@@ -306,9 +308,9 @@ bool CNetworkWin10::PingHost(unsigned long host, unsigned int timeout_ms /* = 20
 
   SetLastError(ERROR_SUCCESS);
 
-  DWORD dwRetVal = IcmpSendEcho2(hIcmpFile, nullptr, nullptr, nullptr,
-                                 host, SendData, sizeof(SendData), nullptr,
-                                 ReplyBuffer, sizeof(ReplyBuffer), timeout_ms);
+  DWORD dwRetVal =
+      IcmpSendEcho2(hIcmpFile, nullptr, nullptr, nullptr, host, SendData, sizeof(SendData), nullptr,
+                    ReplyBuffer, sizeof(ReplyBuffer), static_cast<DWORD>(timeout.count()));
 
   DWORD lastErr = GetLastError();
   if (lastErr != ERROR_SUCCESS && lastErr != IP_REQ_TIMED_OUT)

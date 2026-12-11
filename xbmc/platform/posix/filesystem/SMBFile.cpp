@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -190,11 +191,11 @@ bool TurnOnThreadSupport()
 // libsmbclient connects, and where the server has none to spare, first
 // evicts the least recently used connection no file is open on - one
 // of its own context's, else one of another of the server's contexts
-// not in a call. Where there is none, it waits for one, for a while,
-// then connects over the budget, at once where the server has one
-// context (MakeRoom()). So contexts connecting at once can't take the
-// server over between them, and none waits for a connection to fail
-// before another is let go.
+// not in a call. Where there is none, it connects over the budget,
+// after waiting a while only where another context's read, write or
+// seek may leave one idle (MakeRoom()). So contexts connecting at once
+// can't take the server over between them, and none waits for a
+// connection to fail before another is let go.
 //
 // Eviction is synchronous, via remove_unused_server(). The call is
 // made without holding the cache's mutex, because on success the
@@ -214,8 +215,8 @@ namespace
 constexpr size_t MAX_CACHED_SERVERS = 15;
 // SMB over TCP, which libsmbclient tries first where a URL gives no port
 constexpr int SMB_TCP_PORT = 445;
-// How long a call waits for room for a connection, where every connection of its server has a file
-// open on it or is on a context in a call, before it connects all the same
+// How long a call waits for room for a connection, while another of its server's contexts is in a
+// read, write or seek that may leave one idle, before it connects all the same
 constexpr std::chrono::seconds MAKE_ROOM_TIMEOUT{3};
 constexpr std::chrono::milliseconds MAKE_ROOM_RETRY{5};
 constexpr std::array<std::chrono::milliseconds, 3> SMB_RECONNECT_BACKOFF{
@@ -244,27 +245,29 @@ public:
   int Close(CSmbContext& context, SMBCFILE* file) override
   {
     int result = -1;
+    // made one at a time, as libsmbclient lets go of the file's connection where closing it fails
     smb.Call(context, [&](SMBCCTX* c) { result = smbc_getFunctionClose(c)(c, file); });
     return result;
   }
   ssize_t Read(CSmbContext& context, SMBCFILE* file, void* buffer, size_t size) override
   {
     ssize_t result = -1;
-    smb.Call(context, [&](SMBCCTX* c) { result = smbc_getFunctionRead(c)(c, file, buffer, size); });
+    smb.CallOnOpenFile(context, [&](SMBCCTX* c)
+                       { result = smbc_getFunctionRead(c)(c, file, buffer, size); });
     return result;
   }
   ssize_t Write(CSmbContext& context, SMBCFILE* file, const void* buffer, size_t size) override
   {
     ssize_t result = -1;
-    smb.Call(context,
-             [&](SMBCCTX* c) { result = smbc_getFunctionWrite(c)(c, file, buffer, size); });
+    smb.CallOnOpenFile(context, [&](SMBCCTX* c)
+                       { result = smbc_getFunctionWrite(c)(c, file, buffer, size); });
     return result;
   }
   int64_t Seek(CSmbContext& context, SMBCFILE* file, int64_t offset, int whence) override
   {
     int64_t result = -1;
-    smb.Call(context,
-             [&](SMBCCTX* c) { result = smbc_getFunctionLseek(c)(c, file, offset, whence); });
+    smb.CallOnOpenFile(context, [&](SMBCCTX* c)
+                       { result = smbc_getFunctionLseek(c)(c, file, offset, whence); });
     return result;
   }
   int Stat(CSmbContext& context, const std::string& path, struct stat* buffer) override
@@ -277,6 +280,7 @@ public:
   int FStat(CSmbContext& context, SMBCFILE* file, struct stat* buffer) override
   {
     int result = -1;
+    // made one at a time, as libsmbclient parses and resolves the file's path again for it
     smb.Call(context, [&](SMBCCTX* c) { result = smbc_getFunctionFstat(c)(c, file, buffer); });
     return result;
   }
@@ -292,6 +296,18 @@ public:
     smb.Call(context, [&](SMBCCTX* c)
              { result = smbc_getFunctionRename(c)(c, from.c_str(), c, to.c_str()); });
     return result;
+  }
+  void Abandon(CSmbContextLease context, SMBCFILE* file) override
+  {
+    smb.Abandon(std::move(context), file);
+  }
+  std::chrono::milliseconds AnswerWait() override
+  {
+    // as long as closing the file would have waited, for the CLOSE and the TREE_DISCONNECT
+    const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+    const auto advancedSettings =
+        settingsComponent ? settingsComponent->GetAdvancedSettings() : nullptr;
+    return 2 * std::chrono::seconds(advancedSettings ? advancedSettings->m_sambaclienttimeout : 30);
   }
 };
 
@@ -450,7 +466,7 @@ public:
   const std::shared_ptr<CServerBudget> m_budget;
   SMBCCTX* const m_context;
   // the context whose lock every call on m_context holds, set as it is made
-  CCriticalSection* m_owner{nullptr};
+  CSmbContext* m_owner{nullptr};
   // a connection the call on the context reserved and hasn't made yet, under the owner's lock
   bool m_reserved{false};
   // calls on other contexts evicting from this one, under the budget's lock: it isn't freed
@@ -470,6 +486,9 @@ public:
   // Reverse index: remove_cached_srv_fn only gives us an SMBCSRV*,
   // so we need to map back to a key to clean up m_lru/m_map.
   std::unordered_map<SMBCSRV*, std::string> m_srvToKey;
+  // files left open on the context, as by a recovery whose connection got no answer
+  // (CSMB::Abandon()), closed as the context is freed
+  std::vector<SMBCFILE*> m_abandoned;
 };
 
 CServerCache* GetServerCache(SMBCCTX* c)
@@ -484,6 +503,15 @@ std::string ShareOf(const CURL& url)
   return path.substr(0, path.find('/'));
 }
 
+// Whether a cache key, server\share\user\workgroup, is share's
+bool IsKeyOfShare(const std::string& key, const std::string& share)
+{
+  const size_t start = key.find('\\');
+  const size_t end = key.find('\\', start + 1);
+  return end != std::string::npos &&
+         StringUtils::EqualsNoCase(key.substr(start + 1, end - start - 1), share);
+}
+
 // Whether context holds a connection to share, made with whatever credentials
 bool HoldsShare(const CSmbContext& context, const std::string& share)
 {
@@ -491,16 +519,29 @@ bool HoldsShare(const CSmbContext& context, const std::string& share)
   if (!cache)
     return false;
   std::lock_guard<std::mutex> lock(cache->m_lock);
-  return std::ranges::any_of(cache->m_lru,
-                             [&share](const CacheEntry& entry)
-                             {
-                               // the key is server\share\user\workgroup
-                               const size_t start = entry.key.find('\\');
-                               const size_t end = entry.key.find('\\', start + 1);
-                               return end != std::string::npos &&
-                                      StringUtils::EqualsNoCase(
-                                          entry.key.substr(start + 1, end - start - 1), share);
-                             });
+  return std::ranges::any_of(cache->m_lru, [&share](const CacheEntry& entry)
+                             { return IsKeyOfShare(entry.key, share); });
+}
+
+// With the lock of c's context held: closes its connections to share that no file is open on, so
+// that the next call there connects afresh, as libsmbclient keeps one whose request timed out
+void DropShare(SMBCCTX* c, const std::string& share)
+{
+  CServerCache* cache = GetServerCache(c);
+  const smbc_remove_unused_server_fn removeUnused = smbc_getFunctionRemoveUnusedServer(c);
+  if (!cache || !removeUnused)
+    return;
+  std::vector<SMBCSRV*> held;
+  {
+    std::lock_guard<std::mutex> lock(cache->m_lock);
+    for (const CacheEntry& entry : cache->m_lru)
+    {
+      if (IsKeyOfShare(entry.key, share))
+        held.push_back(entry.srv);
+    }
+  }
+  for (SMBCSRV* srv : held)
+    removeUnused(c, srv);
 }
 
 // -----------------------------------------------------------------
@@ -548,11 +589,21 @@ bool EvictIdle(SMBCCTX* c, bool keepCallUses)
   return false;
 }
 
-// Evicts an idle connection of another of the server's contexts than cache's, one not in a call.
+// Whether a call on another of the server's contexts that needs room may evict from cache's. Not
+// once the context is retired, as every one is by a reset as the device wakes from sleep: it closes
+// on a job, and evicting a connection of its that died in sleep would hold up the call for
+// libsmbclient's timeout, which the reset spares calls.
+bool Evictable(const CServerCache& cache)
+{
+  return cache.m_owner && !cache.m_owner->IsRetired();
+}
+
+// Evicts an idle connection of another of the server's contexts than cache's, one not in a call,
+// and sets busy where one was in a call, as in a read, write or seek, which may leave one idle.
 // The budget's lock is let go while the connection closes, a network call, so that a server that
 // stalls holds up no other context's call, and the context is marked meanwhile so that
 // FreeContext() waits for it.
-bool EvictIdleOfAnother(const CServerCache& cache)
+bool EvictIdleOfAnother(const CServerCache& cache, bool& busy)
 {
   CServerBudget& budget = *cache.m_budget;
   std::vector<const CServerCache*> tried;
@@ -564,14 +615,17 @@ bool EvictIdleOfAnother(const CServerCache& cache)
       std::lock_guard<std::mutex> lock(budget.m_lock);
       for (CServerCache* candidate : budget.m_caches)
       {
-        if (candidate == &cache || !candidate->m_owner ||
+        if (candidate == &cache || !Evictable(*candidate) ||
             std::ranges::find(tried, candidate) != tried.end())
           continue;
         tried.push_back(candidate);
         // Tried, never waited for: its call may be waiting for room too
         std::unique_lock<CCriticalSection> owner(*candidate->m_owner, std::try_to_lock);
         if (!owner.owns_lock())
+        {
+          busy = true;
           continue;
+        }
         other = candidate;
         call = std::move(owner);
         ++other->m_evictions;
@@ -600,10 +654,14 @@ bool EvictIdleOfAnother(const CServerCache& cache)
 // server's budget. Where the server has none to spare, evicts an idle
 // connection first, one of the context's own, else one of another of
 // the server's contexts; where there is none, as where every one has
-// a file open on it, waits for one, up to MAKE_ROOM_TIMEOUT, then
-// connects all the same. Only another context can free a connection
-// while this one waits, holding its lock, so a server with one
-// context doesn't wait. A call can't be failed from here, and waiting
+// a file open on it, connects all the same. It waits for one, up to
+// MAKE_ROOM_TIMEOUT, only while another of the server's contexts it
+// may evict from (Evictable()) is in a call, which then is a read,
+// write or seek of a file open on it that may leave a connection
+// idle: every other call, a close too, takes its turn after this one
+// (CSMB::Call()), so none can let a connection go meanwhile, and a
+// call waiting for its turn holds no lock of its context. A call
+// can't be failed from here, and waiting
 // without end could hold up the UI thread. A connection over the
 // budget so serves a call made while every one the server had was in
 // use, by a file open on it or by a call under way on its context; the
@@ -628,13 +686,13 @@ void MakeRoom(CServerCache& cache)
         break;
       }
     }
-    if (EvictIdle(cache.m_context, true) || EvictIdleOfAnother(cache))
+    bool othersBusy = false;
+    if (EvictIdle(cache.m_context, true) || EvictIdleOfAnother(cache, othersBusy))
       continue;
 
     {
       std::lock_guard<std::mutex> lock(budget.m_lock);
-      if (budget.m_caches.size() < 2 ||
-          std::chrono::steady_clock::now() - start >= MAKE_ROOM_TIMEOUT)
+      if (!othersBusy || std::chrono::steady_clock::now() - start >= MAKE_ROOM_TIMEOUT)
       {
         CLog::LogF(LOGWARNING,
                    "[SMB_SESSION_LIMIT] No connection could be let go, connecting over the budget "
@@ -814,6 +872,16 @@ void ClearServerCache(SMBCCTX* c)
   if (!cache)
     return;
 
+  // first the files left open on it: libsmbclient lets go of no server with a file open on it. Each
+  // that closes on a connection that died waits for the timeout, and lets go of the connection.
+  std::vector<SMBCFILE*> abandoned;
+  {
+    std::lock_guard<std::mutex> lock(cache->m_lock);
+    abandoned.swap(cache->m_abandoned);
+  }
+  for (SMBCFILE* file : abandoned)
+    smbc_getFunctionClose(c)(c, file);
+
   std::list<SMBCSRV*> toClose;
   {
     std::lock_guard<std::mutex> lock(cache->m_lock);
@@ -887,8 +955,66 @@ CSMB::~CSMB()
 
 void CSMB::Deinit()
 {
-  // The contexts without users are closed now, the others as their last user releases them
-  m_pool.RetireAll();
+  // The contexts without users are closed now, the others as their last user releases them. A
+  // server that takes one session at a time would refuse a new one while an old one logs off, so a
+  // checkout waits for those closes as for an idle context's.
+  CloseRetired(m_pool.RetireAll(true));
+}
+
+void CSMB::Reset()
+{
+  // the unused ones, to close on a job, are taken out as the others are retired, so that none
+  // released meanwhile closes on this thread, and counted as closing, as Deinit() has them
+  std::vector<std::shared_ptr<CSmbContext>> unused = m_pool.RetireAll(true);
+  CLog::Log(LOGDEBUG, "SMB: Calls get new contexts, {} unused ones close", unused.size());
+  // A job for each server, as logging off a dead connection waits for its timeout, which would hold
+  // up the other servers' closes, and a checkout for those servers waiting for them
+  std::map<std::string, std::vector<std::shared_ptr<CSmbContext>>> servers;
+  for (std::shared_ptr<CSmbContext>& context : unused)
+    servers[context->GetKey()].push_back(std::move(context));
+  for (auto& server : servers)
+    CloseRetiredOnJob(std::move(server.second));
+}
+
+void CSMB::Abandon(CSmbContextLease context, SMBCFILE* file)
+{
+  if (!context)
+    return;
+  if (CServerCache* cache = GetServerCache(context->Get()))
+  {
+    std::lock_guard<std::mutex> lock(cache->m_lock);
+    cache->m_abandoned.push_back(file);
+  }
+  std::shared_ptr<CSmbContext> unused = m_pool.RetireAndRelease(std::move(context));
+  if (!unused)
+    return;
+  std::vector<std::shared_ptr<CSmbContext>> contexts;
+  contexts.push_back(std::move(unused));
+  CloseRetiredOnJob(std::move(contexts));
+}
+
+void CSMB::CloseRetiredOnJob(std::vector<std::shared_ptr<CSmbContext>> contexts)
+{
+  const auto jobManager = CServiceBroker::GetJobManager();
+  if (!jobManager)
+  {
+    CloseRetired(std::move(contexts));
+    return;
+  }
+  // on a worker of its own, as the lower priorities share a few, and a close may wait for
+  // libsmbclient's timeout
+  jobManager->Submit([this, contexts = std::move(contexts)]() mutable
+                     { CloseRetired(std::move(contexts)); }, CJob::PRIORITY_DEDICATED);
+}
+
+void CSMB::CloseRetired(std::vector<std::shared_ptr<CSmbContext>> contexts)
+{
+  for (std::shared_ptr<CSmbContext>& context : contexts)
+  {
+    const std::string key = context->GetKey();
+    context.reset();
+    m_pool.Closed(key);
+  }
 }
 
 std::string CSMB::GetServerKey(const CURL& url)
@@ -915,6 +1041,25 @@ std::string CSMB::GetServerKey(const CURL& url)
   if (url.HasPort() && url.GetPort() != SMB_TCP_PORT)
     key += StringUtils::Format(":{}", url.GetPort());
   return key;
+}
+
+bool CSMB::IsConnectionError(int error)
+{
+  // libsmbclient gives an errno of the NT status it maps a socket's error to: a reset comes back as
+  // ENETRESET, a connection the server closed as ECONNABORTED. Both, and a connection refused, are
+  // the server's answer: one at its limit of sessions turns the connection away so, as Samba's
+  // 'max smbd processes' closes it.
+  switch (error)
+  {
+    case ETIMEDOUT:
+    case ENETDOWN:
+    case ENETUNREACH:
+    case EHOSTDOWN:
+    case EHOSTUNREACH:
+      return true;
+    default:
+      return false;
+  }
 }
 
 unsigned int CSMB::MaxContextsPerServer()
@@ -962,12 +1107,23 @@ CSmbContextLease CSMB::GetContext(const CURL& url)
   if (!context || share.empty() || (made && !context->IsExtra()) ||
       (!made && (HoldsShare(*context, share) || m_pool.Count(key) == 1)))
     return context;
-  if (TakesSession(*context, url))
+  int error = 0;
+  bool reached = TakesSession(*context, url, &error);
+  // A check that got no answer, as across a device's sleep, or from a server that didn't answer in
+  // time, isn't the share refusing a session: the context's connection to the share is dropped and
+  // the share asked again
+  if (!reached && IsConnectionError(error))
+  {
+    Call(*context, [&share](SMBCCTX* c) { DropShare(c, share); });
+    reached = TakesSession(*context, url, &error);
+  }
+  if (reached)
   {
     if (made)
       m_pool.Confirm(*context);
     return context;
   }
+  const bool refused = !IsConnectionError(error);
   // The share may be one the server doesn't have, or won't open with these credentials, rather
   // than a session it won't take: then each context that holds the share, tried in turn, as one
   // may hold another user's session, or else one the server took already, fails on it too
@@ -1002,6 +1158,15 @@ CSmbContextLease CSMB::GetContext(const CURL& url)
       m_pool.Confirm(*context);
     return context;
   }
+  if (!refused)
+  {
+    // its connection failed again where another context reaches the share: it goes, the server
+    // keeping as many contexts as it had
+    CLog::Log(LOGINFO, "SMB: A context of {} couldn't reach {}, its calls go on the others", key,
+              share);
+    m_pool.Retire(*context);
+    return taken;
+  }
   CLog::Log(LOGINFO, "SMB: {} didn't take another session on {}, its calls go on the ones it has",
             key, share);
   // the server's first context still serves its other shares
@@ -1015,7 +1180,7 @@ size_t CSMB::GetContexts(const CURL& url)
   return m_pool.Count(GetServerKey(GetResolvedUrl(url)));
 }
 
-bool CSMB::TakesSession(CSmbContext& context, const CURL& url)
+bool CSMB::TakesSession(CSmbContext& context, const CURL& url, int* error)
 {
   // the share of url, as url's credentials reach it
   const std::string share = ShareOf(url);
@@ -1027,6 +1192,8 @@ bool CSMB::TakesSession(CSmbContext& context, const CURL& url)
   struct stat info = {};
   int result = -1;
   Call(context, [&](SMBCCTX* c) { result = smbc_getFunctionStat(c)(c, encoded.c_str(), &info); });
+  if (result != 0 && error)
+    *error = errno;
   return result == 0;
 }
 
@@ -1037,19 +1204,68 @@ bool CSMB::CallsOneAtATime() const
 
 void CSMB::Call(CSmbContext& context, const std::function<void(SMBCCTX*)>& call)
 {
+  MakeCall(context, call, false);
+}
+
+void CSMB::CallOnOpenFile(CSmbContext& context, const std::function<void(SMBCCTX*)>& call)
+{
+  MakeCall(context, call, true);
+}
+
+void CSMB::MakeCall(CSmbContext& context,
+                    const std::function<void(SMBCCTX*)>& call,
+                    bool onOpenFile)
+{
+  // A read, write or seek of a file already open is made beside other calls, unless all are made
+  // one at a time. It counts itself before it looks, so that a context made to log either sees it,
+  // and waits for it to end before Samba logs (NewContext()), or is seen.
+  bool beside = false;
+  if (onOpenFile)
+  {
+    ++m_callsBeside;
+    beside = !CallsOneAtATime();
+    if (!beside)
+      EndCallBeside();
+  }
   std::unique_lock serial(*this, std::defer_lock);
-  if (CallsOneAtATime())
+  if (!beside && CallsOneAtATime())
     serial.lock();
-  std::unique_lock lock(context);
+  // Every other call takes its turn under the calls lock, whether or not all are made one at a time,
+  // so that none is made beside another as that changes. The turn is taken after the context's lock,
+  // for the call alone, and waited for without the context's lock, so that a call making room for a
+  // connection may evict from the context of one waiting (MakeRoom()).
+  std::unique_lock lock(context, std::defer_lock);
+  std::unique_lock calls(m_callsLock, std::defer_lock);
+  while (true)
+  {
+    lock.lock();
+    if (beside || calls.try_lock())
+      break;
+    lock.unlock();
+    const std::lock_guard turn(m_callsLock);
+  }
 
   call(context.Get());
   EndCall(context.Get());
 
   const int error = errno;
+  if (calls.owns_lock())
+    calls.unlock();
   lock.unlock();
   if (serial.owns_lock())
     serial.unlock();
+  if (beside)
+    EndCallBeside();
   errno = error;
+}
+
+void CSMB::EndCallBeside()
+{
+  if (--m_callsBeside == 0)
+  {
+    const std::lock_guard besideLock(m_besideLock);
+    m_besideEnded.notify_all();
+  }
 }
 
 void CSMB::WriteConfig(const std::string& home)
@@ -1153,6 +1369,8 @@ void CSMB::WriteConfig(const std::string& home)
 std::shared_ptr<CSmbContext> CSMB::NewContext(const std::string& key)
 {
   std::unique_lock lock(*this);
+  // libsmbclient's setup is the process's, so a context isn't made during another's call
+  std::unique_lock calls(m_callsLock);
 
   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
 
@@ -1188,7 +1406,13 @@ std::shared_ptr<CSmbContext> CSMB::NewContext(const std::string& key)
   // freed, and a context that logs errors only is made (CallsOneAtATime())
   const int logLevel = CServiceBroker::GetLogging().CanLogComponent(LOGSAMBA) ? 10 : 0;
   if (logLevel > 0)
+  {
     ++m_loggingContexts;
+    // the reads, writes and seeks made beside other calls until now end first: those after take
+    // their turns
+    std::unique_lock besideLock(m_besideLock);
+    m_besideEnded.wait(besideLock, [this] { return m_callsBeside == 0; });
+  }
   m_sambaLogLevel = logLevel;
   smbc_setDebug(context, logLevel);
   smbc_setLogCallback(context, this, xb_smbc_log);
@@ -1264,14 +1488,29 @@ void CSMB::FreeContext(SMBCCTX* context)
     std::erase(cache->m_budget->m_caches, cache);
   }
 
-  // Closing its servers waits on them. Where libsmbclient takes calls on several threads, the lock
-  // isn't needed for that, as the context has no users left.
+  // Closing the files left open on it (CSMB::Abandon()), and its servers, waits on them, for
+  // libsmbclient's timeout where a connection died. The context has no users left and a close
+  // uses its own connections, so it is made beside other calls, as a read is, rather than hold up
+  // every call meanwhile, and counted as one, so that a context made to log waits for it
+  // (NewContext()). Where all calls are made one at a time, it takes its turn too. Freeing the
+  // context takes its turn, as libsmbclient tears down there what it set up for the context.
   std::unique_lock lock(*this, std::defer_lock);
-  if (CallsOneAtATime())
+  std::unique_lock calls(m_callsLock, std::defer_lock);
+  ++m_callsBeside;
+  const bool beside = !CallsOneAtATime();
+  if (!beside)
+  {
+    EndCallBeside();
     lock.lock();
+    calls.lock();
+  }
   ClearServerCache(context);
-  if (!lock.owns_lock())
+  if (beside)
+  {
+    EndCallBeside();
     lock.lock();
+    calls.lock();
+  }
 
   CServerCache* cache = GetServerCache(context);
   const bool logged = smbc_getDebug(context) > 0;
@@ -1613,7 +1852,8 @@ int CSMBFile::Truncate(int64_t size)
 
 bool CSMBFile::CanAttemptRecoveryLocked()
 {
-  if (!m_reopenEnabled || m_recoveryAttempts >= SMB_RECONNECT_BACKOFF.size())
+  if (!m_reopenEnabled || (m_recoveryAttempts >= SMB_RECONNECT_BACKOFF.size() &&
+                           !AwaitingAnswerLocked(m_lastRecoveryError)))
   {
     m_reopenEnabled = false;
     m_reopenOnNextRead = false;
@@ -1636,6 +1876,44 @@ void CSMBFile::ResetRecoveryStateLocked()
 {
   m_recoveryAttempts = 0;
   m_lastRecoveryError = 0;
+  m_answerDeadline = {};
+}
+
+void CSMBFile::LetGoOfFailedFileLocked(SMBCFILE* file, int error)
+{
+  if (!CSMB::IsConnectionError(error))
+  {
+    m_fileOperations.Close(*m_context, file);
+    return;
+  }
+  // Closing a file whose connection got no answer would wait for libsmbclient's timeout twice: for
+  // the CLOSE, and, as libsmbclient then drops the connection, for its TREE_DISCONNECT. The file is
+  // left to its context, which closes on a job, and reopened on another, again while the server
+  // doesn't answer, as after the device woke before its network was back, for as long as the close
+  // would have waited.
+  if (m_answerDeadline == std::chrono::steady_clock::time_point{})
+    m_answerDeadline = std::chrono::steady_clock::now() + m_fileOperations.AnswerWait();
+  m_fileOperations.Abandon(std::move(m_context), file);
+}
+
+bool CSMBFile::MayRetryReopenLocked(int error) const
+{
+  return SMBFileRecovery::IsReconnectableReadError(error) || AwaitingAnswerLocked(error);
+}
+
+bool CSMBFile::AwaitingAnswerLocked(int error) const
+{
+  // A tunnel or forward that takes the connection, as an SSH tunnel or a VPN client may, can drop
+  // it while the server can't be reached, as a reset, rather than leave it without an answer
+  return (CSMB::IsConnectionError(error) || SMBFileRecovery::IsReconnectableReadError(error)) &&
+         std::chrono::steady_clock::now() < m_answerDeadline;
+}
+
+std::chrono::milliseconds CSMBFile::RecoveryBackoffLocked() const
+{
+  // the longest, once the attempts are spent and an answer is awaited
+  return SMB_RECONNECT_BACKOFF[std::min<size_t>(m_recoveryAttempts,
+                                                SMB_RECONNECT_BACKOFF.size() - 1)];
 }
 
 bool CSMBFile::ReopenAtPositionLocked(int64_t offset,
@@ -1679,7 +1957,7 @@ bool CSMBFile::ReopenAtPositionLocked(int64_t offset,
       SeekStatus::SUCCESS)
   {
     const int seekErrno = errno;
-    m_fileOperations.Close(*m_context, newFile);
+    LetGoOfFailedFileLocked(newFile, seekErrno);
     errno = seekErrno;
     return false;
   }
@@ -1741,7 +2019,7 @@ ssize_t CSMBFile::Read(void* lpBuf, size_t uiBufSize)
     {
       const int reopenErrno = errno != 0 ? errno : EIO;
       m_lastRecoveryError = reopenErrno;
-      if (!SMBFileRecovery::IsReconnectableReadError(reopenErrno))
+      if (!MayRetryReopenLocked(reopenErrno))
       {
         m_reopenEnabled = false;
         m_reopenOnNextRead = false;
@@ -1811,7 +2089,7 @@ ssize_t CSMBFile::Read(void* lpBuf, size_t uiBufSize)
     m_file = nullptr;
     m_reopenOnNextRead = true;
     m_reopenInProgressGeneration = 0;
-    m_fileOperations.Close(*m_context, failedFile);
+    LetGoOfFailedFileLocked(failedFile, originalReadErrno);
     errno = originalReadErrno;
     return bytesRead;
   }
@@ -1822,7 +2100,7 @@ ssize_t CSMBFile::Read(void* lpBuf, size_t uiBufSize)
   m_file = nullptr;
   m_reopenOnNextRead = true;
   m_reopenInProgressGeneration = recoveryGeneration;
-  m_fileOperations.Close(*m_context, failedFile);
+  LetGoOfFailedFileLocked(failedFile, originalReadErrno);
   errno = originalReadErrno;
   lock.unlock();
 
@@ -1846,7 +2124,7 @@ ssize_t CSMBFile::Read(void* lpBuf, size_t uiBufSize)
       break;
     }
 
-    const auto backoff = SMB_RECONNECT_BACKOFF[m_recoveryAttempts];
+    const auto backoff = RecoveryBackoffLocked();
     lock.unlock();
     std::this_thread::sleep_for(backoff);
     const std::string reopenPath = GetAuthenticatedPath(reopenUrl);
@@ -1874,8 +2152,9 @@ ssize_t CSMBFile::Read(void* lpBuf, size_t uiBufSize)
     {
       finalErrno = errno != 0 ? errno : EIO;
       m_lastRecoveryError = finalErrno;
+      const bool retry = MayRetryReopenLocked(finalErrno);
       lock.unlock();
-      if (!SMBFileRecovery::IsReconnectableReadError(finalErrno))
+      if (!retry)
         break;
       continue;
     }
@@ -1910,11 +2189,15 @@ ssize_t CSMBFile::Read(void* lpBuf, size_t uiBufSize)
     m_lastRecoveryError = finalErrno;
     SMBCFILE* const replacementFile = m_file;
     m_file = nullptr;
-    m_fileOperations.Close(*m_context, replacementFile);
+    // an end too soon is the server's answer: no more is awaited
+    if (retryUnexpectedEof)
+      m_answerDeadline = {};
+    LetGoOfFailedFileLocked(replacementFile, retryUnexpectedEof ? EIO : readErrno);
     errno = finalErrno;
+    const bool retry = retryUnexpectedEof || MayRetryReopenLocked(finalErrno);
     lock.unlock();
 
-    if (!retryUnexpectedEof && !SMBFileRecovery::IsReconnectableReadError(finalErrno))
+    if (!retry)
       break;
   }
 
@@ -2001,7 +2284,7 @@ int64_t CSMBFile::Seek(int64_t iFilePosition, int iWhence)
       m_reopenInProgressGeneration = 0;
       m_lastRecoveryError = seekErrno;
       ++m_positionGeneration;
-      m_fileOperations.Close(*m_context, failedFile);
+      LetGoOfFailedFileLocked(failedFile, seekErrno);
       errno = seekErrno;
       return -1;
     }
@@ -2018,7 +2301,7 @@ int64_t CSMBFile::Seek(int64_t iFilePosition, int iWhence)
     m_lastRecoveryError = seekErrno;
     m_file = nullptr;
     m_reopenOnNextRead = true;
-    m_fileOperations.Close(*m_context, failedFile);
+    LetGoOfFailedFileLocked(failedFile, seekErrno);
   }
   else if (!m_reopenEnabled || !m_reopenOnNextRead)
   {
@@ -2040,7 +2323,7 @@ int64_t CSMBFile::Seek(int64_t iFilePosition, int iWhence)
       break;
     }
 
-    const auto backoff = SMB_RECONNECT_BACKOFF[m_recoveryAttempts];
+    const auto backoff = RecoveryBackoffLocked();
     lock.unlock();
     std::this_thread::sleep_for(backoff);
     const std::string reopenPath = GetAuthenticatedPath(reopenUrl);
@@ -2076,7 +2359,7 @@ int64_t CSMBFile::Seek(int64_t iFilePosition, int iWhence)
 
     finalErrno = errno != 0 ? errno : EIO;
     m_lastRecoveryError = finalErrno;
-    if (!SMBFileRecovery::IsReconnectableReadError(finalErrno))
+    if (!MayRetryReopenLocked(finalErrno))
     {
       m_reopenEnabled = false;
       m_reopenOnNextRead = false;

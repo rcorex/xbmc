@@ -10,6 +10,7 @@
 
 #include "settings/lib/ISettingCallback.h"
 
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -36,7 +37,6 @@ public:
 
 class CSettings;
 class CNetworkServices;
-struct sockaddr;
 
 class CNetworkBase
 {
@@ -85,7 +85,9 @@ public:
                 unsigned short port,
                 unsigned int timeout_ms = 2000,
                 bool readability_check = false);
-  virtual bool PingHost(unsigned long host, unsigned int timeout_ms = 2000) = 0;
+  virtual bool IcmpPing(
+      unsigned long host,
+      const std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) = 0;
 
   // Get/set the nameserver(s)
   virtual std::vector<std::string> GetNameServers(void) = 0;
@@ -100,24 +102,6 @@ public:
 
   // Waits for the first network interface to become available
   void WaitForNet();
-
-  /*!
-    \brief  IPv6/IPv4 compatible conversion of host IP address
-    \param  struct sockaddr
-    \return Function converts binary structure sockaddr to std::string.
-            It can read sockaddr_in and sockaddr_in6, cast as (sockaddr*).
-            IPv4 address is returned in the format x.x.x.x (where x is 0-255),
-            IPv6 address is returned in it's canonised form.
-            On error (or no IPv6/v4 valid input) empty string is returned.
-    */
-  static std::string GetIpStr(const sockaddr* sa);
-
-  /*!
-    \brief  convert prefix length of IPv4 address to IP mask representation
-    \param  prefix length
-    \return
-   */
-  static std::string GetMaskByPrefixLength(uint8_t prefixLength);
 
   std::unique_ptr<CNetworkServices> m_services;
 };

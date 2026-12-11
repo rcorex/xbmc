@@ -8,12 +8,21 @@
 
 #include "ServiceBroker.h"
 #include "network/Network.h"
+#include "network/NetworkUtils.h"
 
 #include <future>
 #include <mutex>
+#include <string>
+#include <vector>
 
 #include <arpa/inet.h>
 #include <gtest/gtest.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+using namespace KODI;
+
+using namespace std::chrono_literals;
 
 class TestNetwork : public testing::Test
 {
@@ -21,25 +30,23 @@ public:
   TestNetwork() = default;
   ~TestNetwork() = default;
 
-  bool PingHost(const std::string& ip) const
+  bool IcmpPing(const std::string& ip) const
   {
     static auto& network = CServiceBroker::GetNetwork();
 
-    return network.PingHost(inet_addr(ip.c_str()), GetPort(), GetTimeout());
+    return network.IcmpPing(inet_addr(ip.c_str()), GetTimeout());
   }
 
-  unsigned int GetPort() const { return m_port; }
-  unsigned int GetTimeout() const { return m_timeoutMs; }
+  std::chrono::milliseconds GetTimeout() const { return m_timeout; }
 
 private:
-  unsigned int m_port{0};
-  unsigned int m_timeoutMs{100};
+  std::chrono::milliseconds m_timeout{100ms};
 };
 
-TEST_F(TestNetwork, PingHost)
+TEST_F(TestNetwork, IcmpPing)
 {
-  EXPECT_TRUE(PingHost("127.0.0.1"));
-  EXPECT_FALSE(PingHost("10.254.254.254"));
+  EXPECT_TRUE(IcmpPing("127.0.0.1"));
+  EXPECT_FALSE(IcmpPing("10.254.254.254"));
 }
 
 namespace
@@ -99,7 +106,7 @@ public:
     return m_interfaces;
   }
   bool GetHostName(std::string&) override { return false; }
-  bool PingHost(unsigned long, unsigned int) override { return false; }
+  bool IcmpPing(unsigned long, std::chrono::milliseconds) override { return false; }
   std::vector<std::string> GetNameServers() override { return {}; }
 
 private:
@@ -116,4 +123,80 @@ TEST_F(TestNetwork, InterfaceListRemainsLockedDuringReads)
   EXPECT_TRUE(network.IsLocalHost("192.0.2.1"));
   EXPECT_TRUE(network.HasInterfaceForIP(0xc0000202));
   EXPECT_NE(network.GetFirstConnectedInterface(), nullptr);
+}
+
+TEST(TestNetworkUtils, GetIpStr)
+{
+  sockaddr_in ipv4{};
+  ipv4.sin_family = AF_INET;
+  ASSERT_EQ(inet_pton(AF_INET, "192.0.2.1", &ipv4.sin_addr), 1);
+  EXPECT_EQ(NETWORK::GetIpStr(reinterpret_cast<const sockaddr*>(&ipv4)), "192.0.2.1");
+
+  sockaddr_in6 ipv6{};
+  ipv6.sin6_family = AF_INET6;
+  ASSERT_EQ(inet_pton(AF_INET6, "2001:db8::1", &ipv6.sin6_addr), 1);
+  EXPECT_EQ(NETWORK::GetIpStr(reinterpret_cast<const sockaddr*>(&ipv6)), "2001:db8::1");
+
+  sockaddr unknown{};
+  unknown.sa_family = AF_UNSPEC;
+  EXPECT_EQ(NETWORK::GetIpStr(&unknown), "");
+  EXPECT_EQ(NETWORK::GetIpStr(nullptr), "");
+}
+
+TEST(TestNetworkUtils, GetMaskByPrefixLength)
+{
+  EXPECT_EQ(NETWORK::GetMaskByPrefixLength(0), "0.0.0.0");
+  EXPECT_EQ(NETWORK::GetMaskByPrefixLength(1), "128.0.0.0");
+  EXPECT_EQ(NETWORK::GetMaskByPrefixLength(8), "255.0.0.0");
+  EXPECT_EQ(NETWORK::GetMaskByPrefixLength(23), "255.255.254.0");
+  EXPECT_EQ(NETWORK::GetMaskByPrefixLength(24), "255.255.255.0");
+  EXPECT_EQ(NETWORK::GetMaskByPrefixLength(32), "255.255.255.255");
+  EXPECT_EQ(NETWORK::GetMaskByPrefixLength(33), "");
+}
+
+namespace
+{
+class CLocalInterface : public CNetworkInterface
+{
+public:
+  bool IsEnabled() const override { return true; }
+  bool IsConnected() const override { return true; }
+  std::string GetMacAddress() const override { return {}; }
+  void GetMacAddressRaw(char[6]) const override {}
+  bool GetHostMacAddress(unsigned long, std::string&) const override { return false; }
+  std::string GetCurrentIPAddress() const override { return "192.0.2.1"; }
+  std::string GetCurrentNetmask() const override { return "255.255.255.0"; }
+  std::string GetCurrentDefaultGateway() const override { return "192.0.2.254"; }
+};
+
+class CLocalNetwork : public CNetworkBase
+{
+public:
+  std::vector<CNetworkInterface*>& GetInterfaceList() override { return m_interfaces; }
+  bool GetHostName(std::string& hostname) override
+  {
+    hostname = "kodi-box";
+    return true;
+  }
+  bool IcmpPing(unsigned long, std::chrono::milliseconds) override { return false; }
+  std::vector<std::string> GetNameServers() override { return {}; }
+
+private:
+  CLocalInterface m_interface;
+  std::vector<CNetworkInterface*> m_interfaces{&m_interface};
+};
+} // namespace
+
+TEST(TestNetworkBase, IsLocalHost)
+{
+  CLocalNetwork network;
+  EXPECT_FALSE(network.IsLocalHost(""));
+  EXPECT_TRUE(network.IsLocalHost("127.0.0.1"));
+  EXPECT_TRUE(network.IsLocalHost("127.1.2.3"));
+  EXPECT_TRUE(network.IsLocalHost("::1"));
+  EXPECT_TRUE(network.IsLocalHost("LocalHost"));
+  EXPECT_TRUE(network.IsLocalHost("Kodi-Box"));
+  EXPECT_TRUE(network.IsLocalHost("192.0.2.1"));
+  EXPECT_FALSE(network.IsLocalHost("192.0.2.2"));
+  EXPECT_FALSE(network.IsLocalHost("example.com"));
 }

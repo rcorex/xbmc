@@ -13,10 +13,12 @@
 #include "threads/Thread.h"
 
 #include <atomic>
+#include <functional>
 #include <map>
 #include <memory>
 #include <queue>
 #include <string>
+#include <utility>
 #include <vector>
 
 // clang-format off
@@ -332,6 +334,21 @@ public:
       uint32_t messageId, int param1, int param2, void* payload, CEvent& abortEvent);
 
   /*!
+   * \brief As above, for a payload the message owns
+   *
+   * The payload outlives this call, so the wait also ends while the message is being processed,
+   * which then finishes without the sender.
+   *
+   * \return the message's result, or -1 if it was dropped or the wait ended first
+   */
+  int SendMsgAbortable(uint32_t messageId,
+                       int param1,
+                       int param2,
+                       std::shared_ptr<void> payload,
+                       CEvent& abortEvent,
+                       std::string strParam = "");
+
+  /*!
    * \brief Send a non-blocking message and return immediately
    *
    * If and what the response is depends entirely on the message being sent and
@@ -445,6 +462,15 @@ public:
   //! \brief Returns true if this is the process / app loop thread.
   bool IsProcessThread() const;
 
+  /*!
+   * \brief Set a function the process thread calls after handling a message that a sender
+   * waits for, just before the sender wakes up
+   */
+  void SetMessageHandledCallback(std::function<void()> callback)
+  {
+    m_messageHandled = std::move(callback);
+  }
+
 private:
   CApplicationMessenger(const CApplicationMessenger&) = delete;
   CApplicationMessenger const& operator=(CApplicationMessenger const&) = delete;
@@ -460,6 +486,7 @@ private:
   std::thread::id m_guiThreadId;
   std::thread::id m_processThreadId;
   std::atomic<bool> m_bStop{false};
+  std::function<void()> m_messageHandled;
 };
 }
 }

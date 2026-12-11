@@ -8,6 +8,7 @@
 
 #include "NetworkWin32.h"
 
+#include "network/NetworkUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 
@@ -29,6 +30,8 @@ namespace
 {
 constexpr auto MAC_LENGTH = 6; // fixed MAC length used in CNetworkInterface
 }
+
+using namespace KODI;
 
 CNetworkInterfaceWin32::CNetworkInterfaceWin32(const IP_ADAPTER_ADDRESSES& adapter)
   : m_adapter(adapter)
@@ -76,7 +79,7 @@ std::string CNetworkInterfaceWin32::GetCurrentIPAddress(void) const
   if (!m_adapter.FirstUnicastAddress)
     return "";
 
-  return CNetworkBase::GetIpStr(m_adapter.FirstUnicastAddress->Address.lpSockaddr);
+  return NETWORK::GetIpStr(m_adapter.FirstUnicastAddress->Address.lpSockaddr);
 }
 
 std::string CNetworkInterfaceWin32::GetCurrentNetmask(void) const
@@ -85,7 +88,7 @@ std::string CNetworkInterfaceWin32::GetCurrentNetmask(void) const
     return "";
 
   if (m_adapter.FirstUnicastAddress->Address.lpSockaddr->sa_family == AF_INET)
-    return CNetworkBase::GetMaskByPrefixLength(m_adapter.FirstUnicastAddress->OnLinkPrefixLength);
+    return NETWORK::GetMaskByPrefixLength(m_adapter.FirstUnicastAddress->OnLinkPrefixLength);
 
   return std::to_string(m_adapter.FirstUnicastAddress->OnLinkPrefixLength);
 }
@@ -95,7 +98,7 @@ std::string CNetworkInterfaceWin32::GetCurrentDefaultGateway(void) const
   if (!m_adapter.FirstGatewayAddress)
     return "";
 
-  return CNetworkBase::GetIpStr(m_adapter.FirstGatewayAddress->Address.lpSockaddr);
+  return NETWORK::GetIpStr(m_adapter.FirstGatewayAddress->Address.lpSockaddr);
 }
 
 std::unique_ptr<CNetworkBase> CNetworkBase::GetNetwork()
@@ -183,7 +186,7 @@ std::vector<std::string> CNetworkWin32::GetNameServers(void)
         continue;
       for (PIP_ADAPTER_DNS_SERVER_ADDRESS dnsAddress = adapter->FirstDnsServerAddress; dnsAddress; dnsAddress = dnsAddress->Next)
       {
-        std::string strIp = CNetworkBase::GetIpStr(dnsAddress->Address.lpSockaddr);
+        std::string strIp = NETWORK::GetIpStr(dnsAddress->Address.lpSockaddr);
         if (!strIp.empty())
           result.push_back(strIp);
       }
@@ -193,15 +196,15 @@ std::vector<std::string> CNetworkWin32::GetNameServers(void)
   return result;
 }
 
-bool CNetworkWin32::PingHost(unsigned long host, unsigned int timeout_ms /* = 2000 */)
+bool CNetworkWin32::IcmpPing(unsigned long host, const std::chrono::milliseconds timeout)
 {
   struct sockaddr sockHost;
   sockHost.sa_family = AF_INET;
   reinterpret_cast<struct sockaddr_in&>(sockHost).sin_addr.S_un.S_addr = host;
-  return PingHost(sockHost, timeout_ms);
+  return IcmpPing(sockHost, timeout);
 }
 
-bool CNetworkWin32::PingHost(const struct sockaddr& host, unsigned int timeout_ms /* = 2000 */)
+bool CNetworkWin32::IcmpPing(const struct sockaddr& host, const std::chrono::milliseconds timeout)
 {
   char SendData[]    = "poke";
   BYTE ReplyBuffer [sizeof(ICMP_ECHO_REPLY) + sizeof(SendData)];
@@ -215,14 +218,22 @@ bool CNetworkWin32::PingHost(const struct sockaddr& host, unsigned int timeout_m
   {
     case AF_INET:
       hIcmpFile = IcmpCreateFile();
-      dwRetVal = IcmpSendEcho2(hIcmpFile, nullptr, nullptr, nullptr, reinterpret_cast<const struct sockaddr_in&>(host).sin_addr.S_un.S_addr, SendData, sizeof(SendData), nullptr, ReplyBuffer, sizeof(ReplyBuffer), timeout_ms);
+      dwRetVal =
+          IcmpSendEcho2(hIcmpFile, nullptr, nullptr, nullptr,
+                        reinterpret_cast<const struct sockaddr_in&>(host).sin_addr.S_un.S_addr,
+                        SendData, sizeof(SendData), nullptr, ReplyBuffer, sizeof(ReplyBuffer),
+                        static_cast<DWORD>(timeout.count()));
       break;
 
     case AF_INET6:
     {
       hIcmpFile = Icmp6CreateFile();
       struct sockaddr_in6 source = { AF_INET6, 0, 0, in6addr_any };
-      dwRetVal = Icmp6SendEcho2(hIcmpFile, nullptr, nullptr, nullptr, &source, &const_cast<struct sockaddr_in6&>(reinterpret_cast<const struct sockaddr_in6&>(host)), SendData, sizeof(SendData), nullptr, ReplyBuffer, sizeof(ReplyBuffer), timeout_ms);
+      dwRetVal = Icmp6SendEcho2(
+          hIcmpFile, nullptr, nullptr, nullptr, &source,
+          &const_cast<struct sockaddr_in6&>(reinterpret_cast<const struct sockaddr_in6&>(host)),
+          SendData, sizeof(SendData), nullptr, ReplyBuffer, sizeof(ReplyBuffer),
+          static_cast<DWORD>(timeout.count()));
       break;
     }
 
