@@ -608,8 +608,19 @@ private:
   mutable std::mutex m_timingMutex;
   Timing m_timing{}; // Protected by m_timingMutex.
   std::atomic<std::chrono::nanoseconds> m_lastRenderPts{NO_PTS};
+
+  // End-of-stream and queue drain tracking
+  std::atomic<bool> m_eos{false};
+  std::atomic<bool> m_draining{false};
+  std::atomic<bool> m_pushedEOS{false};
+  std::atomic<unsigned int> m_queuedVideoPackets{0};
+
+  enum class MediaPlayState { Unknown, Playing, Paused };
+  std::atomic<MediaPlayState> m_mediaPlayState{MediaPlayState::Unknown};
   std::atomic<bool> m_receivedAudioInfo{false};
   std::atomic<bool> m_receivedVideoInfo{false};
+  std::atomic<int> m_speed{DVD_PLAYSPEED_NORMAL};
+  std::atomic<int> m_playRate{DVD_PLAYSPEED_NORMAL};
 
   BitstreamStats m_audioStats{};
   BitstreamStats m_videoStats{};

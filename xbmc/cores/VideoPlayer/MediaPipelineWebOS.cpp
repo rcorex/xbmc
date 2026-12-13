@@ -307,11 +307,15 @@ void CMediaPipelineWebOS::FlushVideoMessages()
 {
   m_processInfo.SetLevelVQ(0);
   m_messageQueueVideo.Flush();
+  // CDVDMessageQueue::Flush() only purges DEMUXER_PACKET by default
+  m_messageQueueVideo.Flush(CDVDMsg::VIDEO_DRAIN);
+  m_queuedVideoPackets.store(0, std::memory_order_release);
 }
 
 void CMediaPipelineWebOS::FlushAudioMessages()
 {
   m_messageQueueAudio.Flush();
+  m_messageQueueAudio.Flush(CDVDMsg::VIDEO_DRAIN);
 }
 
 void CMediaPipelineWebOS::PrepareForNewFile()
@@ -349,6 +353,7 @@ void CMediaPipelineWebOS::Close(const bool sync)
   m_videoClosed = true;
   m_feedingPaused = false;
   m_mediaAPIs = std::make_unique<StarfishMediaAPIs>();
+  m_pts = NO_PTS;
 }
 
 bool CMediaPipelineWebOS::OpenAudioStream(CDVDStreamInfo& audioHint)
@@ -425,7 +430,10 @@ bool CMediaPipelineWebOS::OpenVideoStream(CDVDStreamInfo hint)
     if (m_videoHint.codec == hint.codec && m_videoHint.hdrType == hint.hdrType)
     {
       CWorkerGate::Lock videoLock(m_videoGate);
-      SetupBitstreamConverter(hint);
+      // SetupBitstreamConverter mutates DV/HDR fields; preserve the original hint so subsequent
+      // OpenVideoStream calls do not falsely trigger a codec/HDR mismatch reload
+      CDVDStreamInfo videoHint = hint;
+      SetupBitstreamConverter(videoHint);
       m_videoHint = hint;
 
       m_processInfo.SetVideoInterlaced(hint.interlaced);
@@ -442,7 +450,7 @@ bool CMediaPipelineWebOS::OpenVideoStream(CDVDStreamInfo hint)
         m_processInfo.SetVideoFps(1.0);
       }
 
-      return ConfigureRenderer(hint, fps);
+      return ConfigureRenderer(videoHint, fps);
     }
 
     // Different codec => unload the current stream
@@ -480,6 +488,7 @@ void CMediaPipelineWebOS::Flush(bool sync)
   if (!m_mediaAPIs->flush())
     CLog::LogF(LOGDEBUG, "Failed to flush media APIs");
   ResetBuffers();
+  m_pts = NO_PTS;
   // Without a seek target, the next video packet starts a new segment.
   m_pendingInitialPosition = true;
 }
@@ -564,10 +573,18 @@ void CMediaPipelineWebOS::ResetBuffers()
 {
   FlushAudioMessages();
   FlushVideoMessages();
+  if (m_audioCodec)
+    m_audioCodec->Reset();
+  if (m_audioResample)
+    m_audioResample->Flush();
+  m_audioClock = 0s;
   if (m_bitstream)
     m_bitstream->ResetStartDecode();
   ResetTiming();
   m_pendingStart = true;
+  m_eos.store(false, std::memory_order_release);
+  m_draining.store(false, std::memory_order_release);
+  m_pushedEOS.store(false, std::memory_order_release);
 }
 
 void CMediaPipelineWebOS::SendStartedMessages() const
@@ -596,6 +613,12 @@ bool CMediaPipelineWebOS::HasAudioData() const
   if (!m_pipeline)
     return false;
 
+  // Keep draining until VIDEO_DRAIN propagates through the audio queue and calls pushEOS()
+  if (m_draining.load(std::memory_order_acquire) &&
+      !m_pushedEOS.load(std::memory_order_acquire) &&
+      !m_eos.load(std::memory_order_acquire))
+    return true;
+
   return GetQueuedBytes(StreamType::AUDIO) > 0;
 }
 
@@ -603,6 +626,11 @@ bool CMediaPipelineWebOS::HasVideoData() const
 {
   if (!m_pipeline)
     return false;
+
+  // Track packets popped from m_messageQueueVideo that have not yet been fed into videoSrc
+  if (m_queuedVideoPackets.load(std::memory_order_acquire) > 0 &&
+      !m_eos.load(std::memory_order_acquire))
+    return true;
 
   return GetQueuedBytes(StreamType::VIDEO) > 0;
 }
@@ -638,7 +666,11 @@ void CMediaPipelineWebOS::SendAudioMessage(const std::shared_ptr<CDVDMsg>& msg, 
 
 void CMediaPipelineWebOS::SendVideoMessage(const std::shared_ptr<CDVDMsg>& msg, const int priority)
 {
-  m_messageQueueVideo.Put(msg, priority);
+  // Increment before Put so the worker cannot decrement m_queuedVideoPackets below zero
+  if (msg->IsType(CDVDMsg::DEMUXER_PACKET))
+    m_queuedVideoPackets.fetch_add(1, std::memory_order_release);
+  if (m_messageQueueVideo.Put(msg, priority) != MSGQ_OK && msg->IsType(CDVDMsg::DEMUXER_PACKET))
+    m_queuedVideoPackets.fetch_sub(1, std::memory_order_release);
   if (m_pipeline)
   {
     const unsigned int level = GetQueueLevel(StreamType::VIDEO);
@@ -648,41 +680,66 @@ void CMediaPipelineWebOS::SendVideoMessage(const std::shared_ptr<CDVDMsg>& msg, 
 
 void CMediaPipelineWebOS::SetSpeed(const int speed)
 {
+  // Always record target speed (even before Load completes) so callbacks can reconcile play state
+  m_speed.store(speed, std::memory_order_release);
+
   if (!m_loaded)
     return;
 
   if (speed == DVD_PLAYSPEED_PAUSE)
   {
+    if (m_mediaPlayState.load(std::memory_order_acquire) == MediaPlayState::Paused)
+      return;
+
     if (!m_mediaAPIs->Pause())
       CLog::LogF(LOGERROR, "Pause failed");
+    else
+      m_mediaPlayState.store(MediaPlayState::Paused, std::memory_order_release);
+
     return;
   }
 
+  if (m_mediaPlayState.load(std::memory_order_acquire) == MediaPlayState::Playing &&
+      m_playRate.load(std::memory_order_acquire) == speed)
+    return;
+
   RequestAudioDevice(true);
 
-  if (speed == DVD_PLAYSPEED_NORMAL)
+  // Resume from pause regardless of target speed (e.g. normal, tempo, or FF/RW)
+  if (m_mediaPlayState.load(std::memory_order_acquire) != MediaPlayState::Playing)
   {
     if (!m_mediaAPIs->Play())
     {
       CLog::LogF(LOGERROR, "Play failed");
       RequestAudioDevice(false);
+      return;
     }
+    m_mediaPlayState.store(MediaPlayState::Playing, std::memory_order_release);
   }
 
-  CVariant payload;
-  payload["audioOutput"] = std::abs(speed) <= 2000;
-  payload["playRate"] = speed / 1000.0;
-  std::string output;
-  CJSONVariantWriter::Write(payload, output, true);
+  if (m_playRate.load(std::memory_order_acquire) != speed)
+  {
+    CVariant payload;
+    payload["audioOutput"] = std::abs(speed) <= 2000;
+    payload["playRate"] = speed / 1000.0;
+    std::string output;
+    CJSONVariantWriter::Write(payload, output, true);
 
-  if (!m_mediaAPIs->SetPlayRate(output.c_str()))
-    CLog::LogF(LOGERROR, "SetPlayRate failed");
+    if (!m_mediaAPIs->SetPlayRate(output.c_str()))
+      CLog::LogF(LOGERROR, "SetPlayRate failed");
+    else
+      m_playRate.store(speed, std::memory_order_release);
+  }
 }
 
 double CMediaPipelineWebOS::GetCurrentPts() const
 {
+  const auto pts = m_pts.load(std::memory_order_acquire);
+  if (pts == NO_PTS)
+    return DVD_NOPTS_VALUE;
+
   using dvdTime = std::ratio<1, DVD_TIME_BASE>;
-  return std::chrono::duration_cast<std::chrono::duration<double, dvdTime>>(m_pts.load()).count();
+  return std::chrono::duration_cast<std::chrono::duration<double, dvdTime>>(pts).count();
 }
 
 void CMediaPipelineWebOS::EnableSubtitle(const bool enable)
@@ -710,9 +767,14 @@ void CMediaPipelineWebOS::SetSubtitleDelay(const double delay)
 
 bool CMediaPipelineWebOS::Load(CDVDStreamInfo videoHint, CDVDStreamInfo audioHint)
 {
+  m_mediaPlayState.store(MediaPlayState::Unknown, std::memory_order_release);
+  m_playRate.store(DVD_PLAYSPEED_NORMAL, std::memory_order_release);
   m_receivedAudioInfo.store(false, std::memory_order_release);
   m_receivedVideoInfo.store(false, std::memory_order_release);
   m_acbLoaded.store(false, std::memory_order_release);
+  m_eos.store(false, std::memory_order_release);
+  m_draining.store(false, std::memory_order_release);
+  m_pushedEOS.store(false, std::memory_order_release);
 
   CWorkerGate::Lock videoLock(m_videoGate);
   CWorkerGate::Lock audioLock(m_audioGate);
@@ -844,7 +906,8 @@ bool CMediaPipelineWebOS::Load(CDVDStreamInfo videoHint, CDVDStreamInfo audioHin
   CVariant& esInfo = contents["esInfo"];
   esInfo["pauseAtDecodeTime"] = true;
   esInfo["seperatedPTS"] = true;
-  esInfo["ptsToDecode"] = m_pts.load().count();
+  const auto initialPts = m_pts.load(std::memory_order_acquire);
+  esInfo["ptsToDecode"] = (initialPts == NO_PTS) ? 0 : initialPts.count();
   esInfo["videoWidth"] = videoHint.width;
   esInfo["videoHeight"] = videoHint.height;
   if (videoHint.fpsrate && videoHint.fpsscale)
@@ -996,6 +1059,8 @@ bool CMediaPipelineWebOS::ConfigureRenderer(const CDVDStreamInfo& videoHint, con
 
 void CMediaPipelineWebOS::Unload(const bool sync)
 {
+  m_mediaPlayState.store(MediaPlayState::Unknown, std::memory_order_release);
+  m_playRate.store(DVD_PLAYSPEED_NORMAL, std::memory_order_release);
   m_receivedAudioInfo.store(false, std::memory_order_release);
   m_receivedVideoInfo.store(false, std::memory_order_release);
 
@@ -1019,6 +1084,9 @@ void CMediaPipelineWebOS::Unload(const bool sync)
 
   ResetTiming();
   m_acbLoaded.store(false, std::memory_order_release);
+  m_eos.store(false, std::memory_order_release);
+  m_draining.store(false, std::memory_order_release);
+  m_pushedEOS.store(false, std::memory_order_release);
 
   if (sync)
   {
@@ -1277,6 +1345,10 @@ bool CMediaPipelineWebOS::CanFeedAudio() const
   if (m_pendingInitialPosition || m_pendingSeekPosition.load() != NO_PTS)
     return false;
 
+  // Bypass feed-ahead limit while draining at EOF since playback position stops advancing
+  if (m_draining.load(std::memory_order_acquire))
+    return true;
+
   const std::lock_guard lock(m_timingMutex);
   // Late-starting audio needs to buffer before the playback clock can advance.
   const auto position = std::max(m_timing.feedPosition, m_timing.audio.firstPts);
@@ -1380,6 +1452,11 @@ bool CMediaPipelineWebOS::FeedAudioData(const std::shared_ptr<CDVDMsg>& msg, con
 
   DemuxPacket* packet = std::static_pointer_cast<CDVDMsgDemuxerPacket>(msg)->GetPacket();
 
+  // Guard before duration_cast; DVD_NOPTS_VALUE is an unsigned hex literal that saturates
+  // to INT64_MAX > 0 on ARM
+  if (packet->pts == DVD_NOPTS_VALUE)
+    return true;
+
   const auto pts = std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::duration<double, std::ratio<1, DVD_TIME_BASE>>(packet->pts));
 
@@ -1479,16 +1556,19 @@ bool CMediaPipelineWebOS::FeedVideoData(const std::shared_ptr<CDVDMsg>& msg)
 
   DemuxPacket* packet = std::static_pointer_cast<CDVDMsgDemuxerPacket>(msg)->GetPacket();
 
-  auto pts = std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::duration<double, std::ratio<1, DVD_TIME_BASE>>(packet->pts));
-  auto dts = std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::duration<double, std::ratio<1, DVD_TIME_BASE>>(packet->dts));
+  // Guard before duration_cast; DVD_NOPTS_VALUE is an unsigned hex literal that saturates
+  // to INT64_MAX > 0 on ARM
+  if (!m_videoHint.ptsinvalid && packet->pts == DVD_NOPTS_VALUE)
+    return true;
 
-  if (packet->dts == DVD_NOPTS_VALUE)
-    dts = 0ns;
-
-  if (m_videoHint.ptsinvalid)
-    pts = dts;
+  using dvdTime = std::ratio<1, DVD_TIME_BASE>;
+  const auto pts = m_videoHint.ptsinvalid
+                       ? (packet->dts == DVD_NOPTS_VALUE
+                              ? 0ns
+                              : std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::duration<double, dvdTime>(packet->dts)))
+                       : std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::duration<double, dvdTime>(packet->pts));
 
   if (pts < 0ns)
     return true;
@@ -1622,7 +1702,25 @@ unsigned int CMediaPipelineWebOS::GetQueueCapacity(const StreamType type) const
 
 unsigned int CMediaPipelineWebOS::GetQueuedBytes(const StreamType type) const
 {
+  // GStreamer queues can retain residual non-zero byte counts after EOS
+  if (m_eos.load(std::memory_order_acquire))
+    return 0;
+
   if (type == StreamType::AUDIO && m_audioHint.codec == AV_CODEC_ID_NONE)
+    return 0;
+
+  bool hasFedAudio = false;
+  bool hasFedVideo = false;
+  {
+    const std::lock_guard lock(m_timingMutex);
+    hasFedAudio = m_timing.audio.fedPts != NO_PTS;
+    hasFedVideo = m_timing.fedVideoPts != NO_PTS;
+  }
+
+  // Report 0 before video starts feeding so CVideoPlayer::ShouldWaitForSync() does not stall
+  // on gated audio or stale GStreamer levels
+  if (m_queuedVideoPackets.load(std::memory_order_acquire) == 0 &&
+      (!hasFedVideo || m_pendingStart.load(std::memory_order_acquire)))
     return 0;
 
   const CDVDMessageQueue* queue = nullptr;
@@ -1633,7 +1731,7 @@ unsigned int CMediaPipelineWebOS::GetQueuedBytes(const StreamType type) const
   if (type == StreamType::AUDIO)
   {
     queue = &m_messageQueueAudio;
-    if (m_pipeline)
+    if (m_pipeline && hasFedAudio)
     {
       if (m_pipeline->audioSrc)
         g_object_get(m_pipeline->audioSrc, "current-level-bytes", &queuedSrcBytes, nullptr);
@@ -1646,7 +1744,7 @@ unsigned int CMediaPipelineWebOS::GetQueuedBytes(const StreamType type) const
   else if (type == StreamType::VIDEO)
   {
     queue = &m_messageQueueVideo;
-    if (m_pipeline)
+    if (m_pipeline && hasFedVideo)
     {
       if (m_pipeline->videoSrc)
         g_object_get(m_pipeline->videoSrc, "current-level-bytes", &queuedSrcBytes, nullptr);
@@ -1728,7 +1826,11 @@ void CMediaPipelineWebOS::Process()
     {
       if (msg->IsType(CDVDMsg::DEMUXER_PACKET))
       {
-        if (!FeedVideoData(msg))
+        if (FeedVideoData(msg))
+        {
+          m_queuedVideoPackets.fetch_sub(1, std::memory_order_release);
+        }
+        else
         {
           m_messageQueueVideo.PutBack(msg);
           std::this_thread::sleep_for(10ms);
@@ -1744,14 +1846,39 @@ void CMediaPipelineWebOS::Process()
       else if (msg->IsType(CDVDMsg::VIDEO_DRAIN))
       {
         CLog::LogF(LOGDEBUG, "Received video message: {}", msg->GetMessageType());
-        if (!m_mediaAPIs->pushEOS())
-          CLog::LogF(LOGERROR, "Failed to push EOS message");
+        m_draining.store(true, std::memory_order_release);
 
-        // A seek target past the last video frame lies beyond the settling bound. A drain queued
-        // before a seek survives the packet flush, so require video fed for this segment.
-        const std::lock_guard lock(m_timingMutex);
-        if (m_timing.fedVideoPts != NO_PTS)
-          m_timing.settling = false;
+        bool hasFedVideo = false;
+        {
+          // A seek target past the last video frame lies beyond the settling bound. A drain queued
+          // before a seek survives the packet flush, so require video fed for this segment.
+          const std::lock_guard lock(m_timingMutex);
+          hasFedVideo = m_timing.fedVideoPts != NO_PTS;
+          if (hasFedVideo)
+            m_timing.settling = false;
+        }
+
+        if (!hasFedVideo || m_pendingStart.load(std::memory_order_acquire))
+        {
+          FlushAudioMessages();
+          m_eos.store(true, std::memory_order_release);
+        }
+        else if (m_hasAudio.load(std::memory_order_acquire) &&
+                 m_audioHint.codec != AV_CODEC_ID_NONE &&
+                 !m_audioClosed.load(std::memory_order_acquire))
+        {
+          // Starfish pushEOS() closes both streams, so drain queued audio packets before pushing EOS
+          m_messageQueueAudio.Put(msg, 0);
+        }
+        else
+        {
+          if (!m_mediaAPIs->pushEOS())
+          {
+            CLog::LogF(LOGERROR, "Failed to push EOS message");
+            m_eos.store(true, std::memory_order_release);
+          }
+          m_pushedEOS.store(true, std::memory_order_release);
+        }
       }
       else if (msg->IsType(CDVDMsg::GENERAL_SYNCHRONIZE))
       {
@@ -1840,15 +1967,12 @@ void CMediaPipelineWebOS::ProcessAudio()
 
             using dvdTime = std::ratio<1, DVD_TIME_BASE>;
             if (frame.pts == DVD_NOPTS_VALUE)
-            {
               frame.pts = m_audioClock.count();
-              // guess next pts
-              m_audioClock += std::chrono::duration<double, dvdTime>(frame.duration);
-            }
             else
-            {
               m_audioClock = std::chrono::duration<double, dvdTime>(frame.pts);
-            }
+
+            // Always advance so consecutive frames without PTS receive distinct timestamps
+            m_audioClock += std::chrono::duration<double, dvdTime>(frame.duration);
 
             ActiveAE::CSampleBuffer* buffer = m_encoderBuffers->GetFreeBuffer();
 
@@ -1858,7 +1982,9 @@ void CMediaPipelineWebOS::ProcessAudio()
                 std::pow(10.0, (curDB + m_processInfo.GetVideoSettings().m_CenterMixLevel) / 20.0);
             frame.hasDownmix = true;
             buffer->centerMixLevel = frame.centerMixLevel;
-            buffer->timestamp = static_cast<int64_t>(frame.pts);
+            const auto timestamp = static_cast<int64_t>(frame.pts);
+            // CActiveAEBufferPoolResample treats timestamp == 0 as unset and retains m_lastSamplePts
+            buffer->timestamp = (timestamp == 0) ? 1 : timestamp;
             buffer->pkt->nb_samples = static_cast<int>(frame.nb_frames);
 
             const unsigned int bytes = frame.nb_frames * frame.framesize / frame.planes;
@@ -1875,6 +2001,13 @@ void CMediaPipelineWebOS::ProcessAudio()
             {
               for (const auto& buf : m_audioResample->m_outputSamples)
               {
+                // Skip empty drain buffers emitted when centerMixLevel changes trigger a resampler rebuild
+                if (buf->pkt->nb_samples == 0)
+                {
+                  buf->Return();
+                  continue;
+                }
+
                 const unsigned int maxSize = (m_audioEncoder->GetCodecID() == AV_CODEC_ID_EAC3)
                                                  ? EAC3_MAX_SYNC_FRAME_SIZE
                                                  : AC3_MAX_SYNC_FRAME_SIZE;
@@ -1949,6 +2082,36 @@ void CMediaPipelineWebOS::ProcessAudio()
         else
           // push back as prio message, to process other prio messages
           m_messageQueueAudio.Put(msg, 1);
+      }
+      else if (msg->IsType(CDVDMsg::GENERAL_RESET))
+      {
+        if (m_audioCodec)
+          m_audioCodec->Reset();
+        if (m_audioResample)
+          m_audioResample->Flush();
+        m_audioClock = 0s;
+      }
+      else if (msg->IsType(CDVDMsg::VIDEO_DRAIN))
+      {
+        CLog::LogF(LOGDEBUG, "Received audio message: {}", msg->GetMessageType());
+        bool hasFedVideo = false;
+        {
+          const std::lock_guard lock(m_timingMutex);
+          hasFedVideo = m_timing.fedVideoPts != NO_PTS;
+        }
+        if (!hasFedVideo)
+        {
+          m_eos.store(true, std::memory_order_release);
+        }
+        else
+        {
+          if (!m_mediaAPIs->pushEOS())
+          {
+            CLog::LogF(LOGERROR, "Failed to push EOS message");
+            m_eos.store(true, std::memory_order_release);
+          }
+          m_pushedEOS.store(true, std::memory_order_release);
+        }
       }
       else
       {
@@ -2065,8 +2228,14 @@ void CMediaPipelineWebOS::PlayerCallback(int32_t type, const int64_t numValue, c
         buffer->InvalidateDisplayWindow();
 
       m_renderManager.ShowVideo(true);
-      if (!m_mediaAPIs->Play())
-        CLog::LogF(LOGERROR, "Failed to play");
+      // Starfish must enter Play() after Load() to preroll the initial frame
+      if (m_mediaPlayState.load(std::memory_order_acquire) != MediaPlayState::Playing)
+      {
+        if (!m_mediaAPIs->Play())
+          CLog::LogF(LOGERROR, "Failed to play");
+        else
+          m_mediaPlayState.store(MediaPlayState::Playing, std::memory_order_release);
+      }
       m_pendingStart = true;
       Create();
       m_audioThread = std::thread([this] { ProcessAudio(); });
@@ -2084,6 +2253,8 @@ void CMediaPipelineWebOS::PlayerCallback(int32_t type, const int64_t numValue, c
       m_pipeline = nullptr;
       RequestAudioDevice(false);
       m_acbLoaded.store(false, std::memory_order_release);
+      m_mediaPlayState.store(MediaPlayState::Unknown, std::memory_order_release);
+      m_playRate.store(DVD_PLAYSPEED_NORMAL, std::memory_order_release);
       m_receivedAudioInfo.store(false, std::memory_order_release);
       m_receivedVideoInfo.store(false, std::memory_order_release);
 
@@ -2102,7 +2273,24 @@ void CMediaPipelineWebOS::PlayerCallback(int32_t type, const int64_t numValue, c
     }
     case PF_EVENT_TYPE_STR_STATE_UPDATE__PAUSED:
     {
+      // Re-issue Play() if a late PAUSED callback arrives after playback already resumed
+      if (m_speed.load(std::memory_order_acquire) != DVD_PLAYSPEED_PAUSE)
+      {
+        RequestAudioDevice(true);
+        if (!m_mediaAPIs->Play())
+        {
+          CLog::LogF(LOGERROR, "Failed to play");
+          m_mediaPlayState.store(MediaPlayState::Paused, std::memory_order_release);
+        }
+        else
+        {
+          m_mediaPlayState.store(MediaPlayState::Playing, std::memory_order_release);
+        }
+        break;
+      }
+
       FinishSeekOnStateUpdate();
+      m_mediaPlayState.store(MediaPlayState::Paused, std::memory_order_release);
       RequestAudioDevice(false);
 
       const auto buffer = static_cast<CStarfishVideoBuffer*>(m_picture.videoBuffer);
@@ -2119,16 +2307,36 @@ void CMediaPipelineWebOS::PlayerCallback(int32_t type, const int64_t numValue, c
     case PF_EVENT_TYPE_STR_STATE_UPDATE__PLAYING:
     {
       FinishSeekOnStateUpdate();
-      SendStartedMessages();
+      const bool isPaused = (m_speed.load(std::memory_order_acquire) == DVD_PLAYSPEED_PAUSE);
+      if (isPaused)
+      {
+        // LOADCOMPLETED enters Play() to preroll; pause immediately when target speed is pause
+        if (!m_mediaAPIs->Pause())
+        {
+          CLog::LogF(LOGERROR, "Failed to pause");
+          m_mediaPlayState.store(MediaPlayState::Playing, std::memory_order_release);
+        }
+        else
+        {
+          m_mediaPlayState.store(MediaPlayState::Paused, std::memory_order_release);
+        }
+      }
+      else
+      {
+        m_mediaPlayState.store(MediaPlayState::Playing, std::memory_order_release);
+        RequestAudioDevice(true);
+        if (!m_pendingStart.load(std::memory_order_acquire))
+          SendStartedMessages();
+      }
 
       const auto buffer = static_cast<CStarfishVideoBuffer*>(m_picture.videoBuffer);
       if (const auto acb = buffer ? buffer->GetAcbHandle() : nullptr)
       {
-        CLog::LogF(
-            LOGINFO,
-            "AcbAPI_setState(acbId={}, taskId={}, appState=APPSTATE_FOREGROUND, playState=PLAYSTATE_PLAYING)",
-            acb->Id(), acb->TaskId());
-        AcbAPI_setState(acb->Id(), APPSTATE_FOREGROUND, PLAYSTATE_PLAYING, &acb->TaskId());
+        const auto targetPlayState = isPaused ? PLAYSTATE_PAUSED : PLAYSTATE_PLAYING;
+        CLog::LogF(LOGINFO,
+                   "AcbAPI_setState(acbId={}, taskId={}, appState=APPSTATE_FOREGROUND, playState={})",
+                   acb->Id(), acb->TaskId(), isPaused ? "PLAYSTATE_PAUSED" : "PLAYSTATE_PLAYING");
+        AcbAPI_setState(acb->Id(), APPSTATE_FOREGROUND, targetPlayState, &acb->TaskId());
       }
       break;
     }
@@ -2142,6 +2350,9 @@ void CMediaPipelineWebOS::PlayerCallback(int32_t type, const int64_t numValue, c
           std::make_shared<CDVDMsgType<SStateMsg>>(CDVDMsg::PLAYER_REPORT_STATE, msg));
       break;
     }
+    case PF_EVENT_TYPE_STR_STATE_UPDATE__ENDOFSTREAM:
+      m_eos.store(true, std::memory_order_release);
+      break;
     case PF_EVENT_TYPE_DROPPED_FRAME:
       m_droppedFrames += static_cast<unsigned long>(numValue);
       break;
