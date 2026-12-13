@@ -360,7 +360,10 @@ bool CMediaPipelineWebOS::OpenAudioStream(CDVDStreamInfo& audioHint)
 
   if (m_loaded)
   {
-    if (m_webOSVersion >= 6)
+    const bool altMethod = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+        CSettings::SETTING_AUDIOOUTPUT_WEBOS_ALT_AUDIOTRACK_CHANGE);
+
+    if (m_webOSVersion >= 6 && !altMethod)
     {
       const CWorkerGate::Lock audioLock(m_audioGate);
       {
@@ -399,6 +402,9 @@ bool CMediaPipelineWebOS::OpenAudioStream(CDVDStreamInfo& audioHint)
     }
     // API introduced in webOS 6.0, so we need to handle older versions differently
     Unload(true);
+    // Purge here so stale packets are not decoded or fed by Load before the seek runs
+    FlushAudioMessages();
+    FlushVideoMessages();
 
     m_mediaAPIs = std::make_unique<StarfishMediaAPIs>();
     m_audioClosed = false;
@@ -482,7 +488,8 @@ void CMediaPipelineWebOS::Flush(bool sync)
   CWorkerGate::Lock videoLock(m_videoGate);
   CWorkerGate::Lock audioLock(m_audioGate);
 
-  if (!m_mediaAPIs->flush())
+  // Avoid flushing media APIs before the initial segment starts (e.g. after Load) to preserve video extradata
+  if (!m_pendingInitialPosition && !m_mediaAPIs->flush())
     CLog::LogF(LOGDEBUG, "Failed to flush media APIs");
   ResetBuffers();
   m_pts = NO_PTS;
@@ -525,7 +532,7 @@ void CMediaPipelineWebOS::SeekPipeline(const std::chrono::nanoseconds pts)
     }
     CLog::LogF(LOGWARNING, "Failed to seek media pipeline to {} ms; falling back to decode time",
                position.count());
-    if (!m_mediaAPIs->flush())
+    if (!m_pendingInitialPosition && !m_mediaAPIs->flush())
       CLog::LogF(LOGWARNING, "Failed to flush media pipeline before setting decode time");
     SetDecodePosition(position);
   }
