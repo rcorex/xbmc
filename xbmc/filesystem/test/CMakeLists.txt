@@ -1,5 +1,6 @@
 set(SOURCES TestAddonsPaths.cpp
             TestAudioBookFileDirectory.cpp
+            TestDAVCommon.cpp
             TestDataFile.cpp
             TestDataURI.cpp
             TestDirectory.cpp
@@ -8,6 +9,7 @@ set(SOURCES TestAddonsPaths.cpp
             TestFile.cpp
             TestFileCache.cpp
             TestFileFactory.cpp
+            TestFTPParse.cpp
             TestLibraryPaths.cpp
             TestSmartPlaylistDirectory.cpp
             TestSourcesDirectory.cpp
