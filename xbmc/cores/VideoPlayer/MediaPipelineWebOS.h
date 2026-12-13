@@ -529,6 +529,8 @@ private:
                              int& height,
                              int& framerate) const;
 
+  void CheckAndEmitAcbLoaded();
+
   static constexpr std::chrono::nanoseconds NO_PTS{-1};
 
   enum class SeekState
@@ -557,6 +559,7 @@ private:
 
   std::condition_variable m_eventCondition;
   std::mutex m_eventMutex;
+  std::mutex m_callbackMutex;
 
   mediapipeline::PipelineGStreamerElements* m_pipeline{nullptr};
   unsigned int m_webOSVersion{4};
@@ -593,6 +596,7 @@ private:
   CDVDClock& m_clock;
   CDVDOverlayContainer& m_overlayContainer;
   std::atomic<bool> m_hasAudio{true};
+  std::atomic<bool> m_acbLoaded{false};
 
   std::mutex m_audioDeviceMutex;
   bool m_ownsAudioDevice{false};
@@ -603,6 +607,8 @@ private:
   mutable std::mutex m_timingMutex;
   Timing m_timing{}; // Protected by m_timingMutex.
   std::atomic<std::chrono::nanoseconds> m_lastRenderPts{NO_PTS};
+  std::atomic<bool> m_receivedAudioInfo{false};
+  std::atomic<bool> m_receivedVideoInfo{false};
 
   BitstreamStats m_audioStats{};
   BitstreamStats m_videoStats{};
