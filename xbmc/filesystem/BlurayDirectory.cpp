@@ -243,6 +243,7 @@ void RemoveDuplicatePlaylists(std::vector<PlaylistInformation>& playlists)
       if (playlists[i].duration == playlists[j].duration &&
           playlists[i].audioStreams == playlists[j].audioStreams &&
           playlists[i].pgStreams == playlists[j].pgStreams &&
+          playlists[i].presentedStreams == playlists[j].presentedStreams &&
           playlists[i].chapters == playlists[j].chapters &&
           playlists[i].clips == playlists[j].clips)
       {
@@ -265,25 +266,7 @@ bool SetStreamDetails(const CURL& url,
                                clipCache))
     return false;
 
-  // Video stream (first one only)
-  CVideoInfoTag* info{item.GetVideoInfoTag()};
-  if (!title.videoStreams.empty())
-    info->m_streamDetails.SetStreams(title.videoStreams[0],
-                                     static_cast<int>(title.duration.count() / 1000),
-                                     AudioStreamInfo{}, SubtitleStreamInfo{}, CStreamDetail::MEDIA);
-  else
-    info->m_streamDetails.SetStreams(VideoStreamInfo{}, 0, AudioStreamInfo{}, SubtitleStreamInfo{},
-                                     CStreamDetail::MEDIA);
-
-  // Audio streams
-  for (const auto& audio : title.audioStreams)
-    info->m_streamDetails.AddStream(new CStreamDetailAudio(audio, CStreamDetail::MEDIA));
-
-  // Subtitles
-  for (const auto& subtitle : title.pgStreams)
-    info->m_streamDetails.AddStream(new CStreamDetailSubtitle(subtitle, CStreamDetail::MEDIA));
-
-  info->m_streamDetails.DetermineBestStreams();
+  CStreamParser::SetStreamDetails(title, item.GetVideoInfoTag()->m_streamDetails);
   return true;
 }
 
