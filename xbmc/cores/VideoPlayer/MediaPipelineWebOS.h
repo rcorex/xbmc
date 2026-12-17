@@ -568,7 +568,7 @@ private:
   std::atomic<std::chrono::nanoseconds> m_pendingSeekPosition{NO_PTS};
   std::atomic<bool> m_subtitle{false};
   std::atomic<double> m_subtitleDelay{0.0};
-  std::atomic<bool> m_needsTranscode{false};
+  std::atomic<AVCodecID> m_transcodeCodec{AV_CODEC_ID_NONE};
   std::atomic<std::chrono::nanoseconds> m_pts{std::chrono::nanoseconds(0)};
   VideoPicture m_picture{};
   std::unique_ptr<StarfishMediaAPIs> m_mediaAPIs;
@@ -581,7 +581,6 @@ private:
   std::unique_ptr<CAEEncoderFFmpeg> m_audioEncoder{nullptr};
   CAELimiter m_audioLimiter;
   std::atomic<unsigned long> m_droppedFrames{0};
-  std::chrono::duration<double, std::ratio<1, DVD_TIME_BASE>> m_audioClock{0.0};
 
   CWorkerGate m_videoGate;
   CWorkerGate m_audioGate;

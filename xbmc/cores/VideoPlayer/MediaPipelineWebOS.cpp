@@ -253,11 +253,8 @@ std::string CMediaPipelineWebOS::GetAudioInfo() const
   const double kbps = m_audioStats.GetBitrate() / 1024.0;
 
   std::string transcodedInfo;
-  if (m_audioEncoder)
-  {
-    transcodedInfo = fmt::format(
-        ", transcoded {}", (m_audioEncoder->GetCodecID() == AV_CODEC_ID_EAC3) ? "eac3" : "ac3");
-  }
+  if (const auto codec = m_transcodeCodec.load(); codec != AV_CODEC_ID_NONE)
+    transcodedInfo = fmt::format(", transcoded {}", codec == AV_CODEC_ID_EAC3 ? "eac3" : "ac3");
 
   return fmt::format("aq:{:02}% {:.3f}s {:.3f}Kb, Kb/s:{:.2f}{}", level, ts, kb, kbps,
                      transcodedInfo);
@@ -385,9 +382,9 @@ bool CMediaPipelineWebOS::OpenAudioStream(CDVDStreamInfo& audioHint)
       if (Supports(audioHint))
         m_processInfo.SetAudioDecoderName("starfish-" +
                                           std::string(ms_codecMap.at(audioHint.codec).data()));
-      else if (m_audioEncoder)
+      else if (m_transcodeCodec != AV_CODEC_ID_NONE)
       {
-        m_processInfo.SetAudioDecoderName((m_audioEncoder->GetCodecID() == AV_CODEC_ID_EAC3)
+        m_processInfo.SetAudioDecoderName((m_transcodeCodec == AV_CODEC_ID_EAC3)
                                               ? "starfish-EAC3 (transcoding)"
                                               : "starfish-AC3 (transcoding)");
       }
@@ -563,6 +560,14 @@ void CMediaPipelineWebOS::ResetBuffers()
 {
   FlushAudioMessages();
   FlushVideoMessages();
+  if (m_audioCodec)
+  {
+    m_audioCodec->Reset();
+    // Both the resampler and the AC-3/E-AC-3 encoder retain samples across packets.
+    m_audioResample.reset();
+    m_encoderBuffers.reset();
+    m_audioEncoder.reset();
+  }
   if (m_bitstream)
     m_bitstream->ResetStartDecode();
   ResetTiming();
@@ -806,6 +811,7 @@ bool CMediaPipelineWebOS::Load(CDVDStreamInfo videoHint, CDVDStreamInfo audioHin
 
   if (audioHint.codec == AV_CODEC_ID_NONE)
   {
+    m_transcodeCodec = AV_CODEC_ID_NONE;
     m_audioCodec = nullptr;
     m_audioEncoder = nullptr;
     m_audioResample = nullptr;
@@ -934,9 +940,9 @@ bool CMediaPipelineWebOS::Load(CDVDStreamInfo videoHint, CDVDStreamInfo audioHin
     if (Supports(audioHint))
       m_processInfo.SetAudioDecoderName(std::string("starfish-") +
                                         ms_codecMap.at(audioHint.codec).data());
-    else if (m_audioEncoder)
+    else if (m_transcodeCodec != AV_CODEC_ID_NONE)
     {
-      m_processInfo.SetAudioDecoderName((m_audioEncoder->GetCodecID() == AV_CODEC_ID_EAC3)
+      m_processInfo.SetAudioDecoderName((m_transcodeCodec == AV_CODEC_ID_EAC3)
                                             ? "starfish-EAC3 (transcoding)"
                                             : "starfish-AC3 (transcoding)");
     }
@@ -1012,6 +1018,7 @@ void CMediaPipelineWebOS::Unload(const bool sync)
 
 std::string CMediaPipelineWebOS::SetupAudio(CDVDStreamInfo& audioHint, CVariant& optInfo)
 {
+  m_transcodeCodec = AV_CODEC_ID_NONE;
   m_audioCodec = nullptr;
   m_audioEncoder = nullptr;
   m_audioResample = nullptr;
@@ -1046,9 +1053,8 @@ std::string CMediaPipelineWebOS::SetupAudio(CDVDStreamInfo& audioHint, CVariant&
       m_audioCodec = nullptr;
       return "";
     }
-    m_audioEncoder = std::make_unique<CAEEncoderFFmpeg>();
-
-    if (WebOSTVPlatformConfig::SupportsEAC3())
+    m_transcodeCodec = WebOSTVPlatformConfig::SupportsEAC3() ? AV_CODEC_ID_EAC3 : AV_CODEC_ID_AC3;
+    if (m_transcodeCodec == AV_CODEC_ID_EAC3)
     {
       codecName = "AC3 PLUS";
       setAC3PlusInfo(audioHint, optInfo);
@@ -1112,6 +1118,8 @@ std::string CMediaPipelineWebOS::SetupAudio(CDVDStreamInfo& audioHint, CVariant&
 
 void CMediaPipelineWebOS::SetupBitstreamConverter(CDVDStreamInfo& hint)
 {
+  m_bitstream.reset();
+
   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   const bool convertDovi =
       hint.dovi.el_present_flag || settings->GetBool(CSettings::SETTING_VIDEOPLAYER_CONVERTDOVI);
@@ -1358,12 +1366,11 @@ bool CMediaPipelineWebOS::FeedAudioData(const std::shared_ptr<CDVDMsg>& msg, con
     return false;
 
   DemuxPacket* packet = std::static_pointer_cast<CDVDMsgDemuxerPacket>(msg)->GetPacket();
+  if (packet->pts == DVD_NOPTS_VALUE || packet->pts < 0.0)
+    return true;
 
   const auto pts = std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::duration<double, std::ratio<1, DVD_TIME_BASE>>(packet->pts));
-
-  if (pts < 0ns)
-    return true;
 
   // Consume early audio so a full queue cannot prevent demuxing the first video packet.
   const auto seekPosition = m_pendingSeekPosition.load();
@@ -1458,19 +1465,13 @@ bool CMediaPipelineWebOS::FeedVideoData(const std::shared_ptr<CDVDMsg>& msg)
 
   DemuxPacket* packet = std::static_pointer_cast<CDVDMsgDemuxerPacket>(msg)->GetPacket();
 
-  auto pts = std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::duration<double, std::ratio<1, DVD_TIME_BASE>>(packet->pts));
-  auto dts = std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::duration<double, std::ratio<1, DVD_TIME_BASE>>(packet->dts));
-
-  if (packet->dts == DVD_NOPTS_VALUE)
-    dts = 0ns;
-
-  if (m_videoHint.ptsinvalid)
-    pts = dts;
-
-  if (pts < 0ns)
+  const double timestamp =
+      (m_videoHint.ptsinvalid || packet->pts == DVD_NOPTS_VALUE) ? packet->dts : packet->pts;
+  if (timestamp == DVD_NOPTS_VALUE || timestamp < 0.0)
     return true;
+
+  const auto pts = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::duration<double, std::ratio<1, DVD_TIME_BASE>>(timestamp));
 
   uint8_t* data = packet->pData;
   size_t size = packet->iSize;
@@ -1727,6 +1728,9 @@ void CMediaPipelineWebOS::Process()
 
 void CMediaPipelineWebOS::ProcessAudio()
 {
+  double nextDecodedPts = 0.0;
+  double nextEncodedPts = 0.0;
+
   m_audioGate.SetRunning(true);
   m_audioStats.Start();
   while (!m_bStop)
@@ -1759,10 +1763,16 @@ void CMediaPipelineWebOS::ProcessAudio()
               AEAudioFormat dstFormat = m_audioCodec->GetFormat();
               dstFormat.m_sampleRate = SelectTranscodingSampleRate(dstFormat.m_sampleRate);
               dstFormat.m_dataFormat = AE_FMT_FLOATP;
-              dstFormat.m_streamInfo.m_type = WebOSTVPlatformConfig::SupportsEAC3()
+              dstFormat.m_streamInfo.m_type = m_transcodeCodec == AV_CODEC_ID_EAC3
                                                   ? CAEStreamInfo::DataType::STREAM_TYPE_EAC3
                                                   : CAEStreamInfo::DataType::STREAM_TYPE_AC3;
-              m_audioEncoder->Initialize(dstFormat, true);
+              m_audioEncoder = std::make_unique<CAEEncoderFFmpeg>();
+              if (!m_audioEncoder->Initialize(dstFormat, true))
+              {
+                CLog::LogF(LOGERROR, "Failed to initialize audio encoder");
+                continue;
+              }
+              m_transcodeCodec = m_audioEncoder->GetCodecID();
               const std::shared_ptr<CSettings> settings =
                   CServiceBroker::GetSettingsComponent()->GetSettings();
               auto quality = static_cast<AEQuality>(
@@ -1777,6 +1787,8 @@ void CMediaPipelineWebOS::ProcessAudio()
                   !settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_MAINTAINORIGINALVOLUME),
                   static_cast<float>(sublevel));
               m_audioResample->FillBuffer();
+              nextDecodedPts = frame.pts != DVD_NOPTS_VALUE ? frame.pts : 0.0;
+              nextEncodedPts = nextDecodedPts;
 
               AEAudioFormat input = m_audioCodec->GetFormat();
               input.m_frames = std::max(frame.nb_frames, MIN_AUDIO_RESAMPLE_BUFFER_SIZE);
@@ -1792,17 +1804,14 @@ void CMediaPipelineWebOS::ProcessAudio()
               m_processInfo.SetAudioBitsPerSample(frame.bits_per_sample);
             }
 
-            using dvdTime = std::ratio<1, DVD_TIME_BASE>;
-            if (frame.pts == DVD_NOPTS_VALUE)
+            // Millisecond-rounded input PTS must not shift the start of a buffered packet.
+            if (frame.pts != DVD_NOPTS_VALUE &&
+                std::abs(frame.pts - nextDecodedPts) > DVD_MSEC_TO_TIME(1))
             {
-              frame.pts = m_audioClock.count();
-              // guess next pts
-              m_audioClock += std::chrono::duration<double, dvdTime>(frame.duration);
+              nextEncodedPts += frame.pts - nextDecodedPts;
+              nextDecodedPts = frame.pts;
             }
-            else
-            {
-              m_audioClock = std::chrono::duration<double, dvdTime>(frame.pts);
-            }
+            nextDecodedPts += frame.duration;
 
             ActiveAE::CSampleBuffer* buffer = m_encoderBuffers->GetFreeBuffer();
 
@@ -1812,7 +1821,6 @@ void CMediaPipelineWebOS::ProcessAudio()
                 std::pow(10.0, (curDB + m_processInfo.GetVideoSettings().m_CenterMixLevel) / 20.0);
             frame.hasDownmix = true;
             buffer->centerMixLevel = frame.centerMixLevel;
-            buffer->timestamp = static_cast<int64_t>(frame.pts);
             buffer->pkt->nb_samples = static_cast<int>(frame.nb_frames);
 
             const unsigned int bytes = frame.nb_frames * frame.framesize / frame.planes;
@@ -1857,7 +1865,9 @@ void CMediaPipelineWebOS::ProcessAudio()
                   }
                 }
 
-                p->m_packet->pts = static_cast<double>(buf->timestamp);
+                p->m_packet->pts = std::round(nextEncodedPts);
+                nextEncodedPts += DVD_SEC_TO_TIME(static_cast<double>(buf->pkt->nb_samples) /
+                                                  buf->pkt->config.sample_rate);
                 p->m_packet->iSize = maxSize;
                 p->m_packet->iStreamId = RESAMPLED_STREAM_ID;
                 p->m_packet->iSize =
